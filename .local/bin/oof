@@ -31,6 +31,8 @@ CONFIG=${OOF_CONFIG:-$HOME/.claude.json}
 STORE=${OOF_STORE:-$HOME/.claude/accounts}
 META=$STORE/meta
 SETTINGS=$STORE/settings.json
+# the menu bar widget, built as an app so its notifications carry oof's name
+BAR=$STORE/bar/oof.app
 # oof start runs oof in the background as this launchd agent.
 LABEL=${OOF_LABEL:-io.github.ankushkun.oof}
 COMMANDS=(status usage limits switch sw use pick menu auto awake start stop set log ls list login save name alias cap rm remove help completion)
@@ -744,6 +746,10 @@ header = \"anthropic-beta: oauth-2025-04-20\"" | curl_cfg)
   esac
 }
 
+# True when the reason fetch_usage gave ($1) means the saved login is gone for
+# good, so only signing in again brings the account back.
+needs_signin() { [[ $1 == *(login has expired|rejected this login|no saved credentials)* ]] }
+
 # Folds the limits from API reply headers into a usage reply: the 5 hour window
 # becomes the session limit and the 7 day one the unscoped weekly limit.
 PROBE_MERGE='
@@ -898,8 +904,8 @@ load_usage() {
 # order lists the indices best first: earliest deadline first, so headroom
 # that resets soonest gets used before it's lost.
 rank() {
-  local i f line lbl pct sev rst note grp scope st free wdl sdl top topl credit_note model=$(model_name)
-  local -a keys
+  local i f line lbl pct sev rst note grp scope st free wdl sdl run exp p top topl credit_note model=$(model_name)
+  local -a keys mine=( ${(s:,:)$(setting order)} )
   us=() uf=() uw=() ux=() ur=() order=()
   for i in "$@"; do
     f=$USAGE_DIR/$rk[i].json
@@ -910,7 +916,7 @@ rank() {
     fi
     ur[i]=$(jq -r "$USAGE_ROWS" "$f" 2>/dev/null) \
       || { us[i]=2 uw[i]="couldn't read the usage reply"; keys+=( "3:000000000000:000000000000:$i" ); continue }
-    st=0 free=0 top=-1 topl="" credit_note=""
+    st=0 free=0 top=-1 topl="" credit_note="" run=0
     wdl=999999999999 sdl=$(( EPOCHSECONDS + 5 * 3600 ))
     for line in ${(f)ur[i]}; do
       IFS=$'\x1f' read -r lbl pct sev rst note grp scope <<< "$line"
@@ -937,6 +943,7 @@ rank() {
       # a running window's headroom expires at its reset, so drain it before
       # starting a fresh 5 hour clock somewhere else
       [[ $grp == session ]] && (( rst > 0 )) && sdl=$rst
+      [[ $grp == session ]] && (( rst > EPOCHSECONDS )) && run=$rst
     done
     us[i]=$st uf[i]=$free
     if [[ -n $credit_note ]]; then uw[i]=$credit_note
@@ -945,12 +952,23 @@ rank() {
     (( st == 3 && free )) && uw[i]+=" · free $(when $free)"
     # Plan accounts sort ahead of Console accounts, then unknowns, then blocked
     # ones. A Console account under its cap sorts by how full the cap is.
+    # Plan accounts with room go the way oof auto's do: in your own order
+    # while you've set one, else the one whose room expires first (a running
+    # 5h window's reset, or the weekly reset), as auto_class explains.
     if (( st == 3 )); then keys+=( "4:${(l:12::0:)free}:000000000000:$i" )
     elif (( st == 2 )); then keys+=( "3:000000000000:000000000000:$i" )
     elif (( rb[i] )); then
       (( top < 0 )) && top=0
       keys+=( "2:${(l:12::0:)top}:000000000000:$i" )
-    else keys+=( "$st:${(l:12::0:)wdl}:${(l:12::0:)sdl}:$i" ); fi
+    elif (( $#mine )); then
+      p=${mine[(Ie)$rk[i]]}
+      (( p )) || p=999
+      keys+=( "$st:${(l:12::0:)p}:000000000000:$i" )
+    else
+      exp=$wdl
+      (( run && run < exp )) && exp=$run
+      keys+=( "$st:${(l:12::0:)exp}:${(l:12::0:)sdl}:$i" )
+    fi
   done
   order=( ${${(o)keys}##*:} )
 }
@@ -1166,9 +1184,32 @@ amore() {
   print -r -- "                             ${msg//${esc}\[[0-9;]#m/}" >> $AUTO_LOG
 }
 
+# Posts a notification: notify <kind> <title> <subtitle> <body> [account].
+# switch: oof moved you, and the account is the one Undo goes back to.
+# api: every plan is full, so a Console account now bills the API.
+# low: auto switching is off and you ran low, and the account is the offer.
+# signin: a saved login is gone, and the account is that one.
+# notify-switch (for switch and api), notify-low and notify-signin turn each
+# off, and notify-sound the sound low and api make. The menu bar widget posts
+# it as oof, with oof's icon and the button that goes with it. Without the
+# widget, osascript posts it, which macOS shows as Script Editor's.
 notify() {
   [[ ${OOF_AUTO_NOTIFY:-$(setting notify on)} == (0|off) ]] && return 0
-  osascript -e "display notification \"${1//\"/}\" with title \"oof auto\"" >/dev/null 2>&1 &!
+  local sound=false
+  case $1 in
+    switch|api) [[ $(setting notify-switch on) == on ]] || return 0 ;;
+    low)        [[ $(setting notify-low on) == on ]] || return 0 ;;
+    signin)     [[ $(setting notify-signin on) == on ]] || return 0 ;;
+  esac
+  [[ $1 == (low|api) && $(setting notify-sound on) == on ]] && sound=true
+  if (( barfd )) && [[ -x $BAR/Contents/MacOS/oof ]]; then
+    jq -nc --arg kind "$1" --arg t "$2" --arg s "$3" --arg b "$4" --arg to "${5-}" \
+      --arg tn "$( [[ -n ${5-} ]] && name_of "$5")" --arg id "$EPOCHREALTIME" --argjson sound $sound \
+      '{notice: {id: $id, kind: $kind, title: $t, subtitle: $s, body: $b, to: $to, toName: $tn, sound: $sound}}' >&$barfd
+  else
+    osascript -e 'on run a' -e 'display notification (item 3 of a) with title (item 1 of a) subtitle (item 2 of a)' \
+      -e 'end run' "$2" "$3" "$4" >/dev/null 2>&1 &!
+  fi
 }
 
 # Prints "<email>#<org>" for an access token. Returns 1 when the token isn't
@@ -1358,14 +1399,26 @@ auto_read() {
   done
 }
 
+# When account i's unused room starts to be lost: the reset of a 5 hour
+# window that's running (its session room goes then), or else the reset of
+# its fullest weekly limit (the weekly room goes then), whichever is first.
+# With neither, nothing is lost by waiting, so it's a week away. Sets REPLY.
+expiry() {
+  local i=$1 e=$(( EPOCHSECONDS + 604800 ))
+  (( wkr[i] > EPOCHSECONDS && wkr[i] < e )) && e=$wkr[i]
+  (( sr[i] > EPOCHSECONDS && sr[i] < e )) && e=$sr[i]
+  REPLY=$e
+}
+
 # Sorts account i into a class, lower being a better place to be, with a key
-# that orders accounts within it:
-#   1  a 5 hour window is already running with room. Drain it before it
-#      resets, soonest reset first, rather than start a new clock elsewhere
-#      while this headroom expires.
-#   2  idle, but its weekly limit resets within a day with 30% or more unused
-#   3  idle, so using it starts a fresh 5 hour window. Most weekly room first.
-#   4  has room, but less than AUTO_ROOM percent
+# that orders accounts within it. Quota that isn't used before its window
+# resets is gone, so accounts with room go earliest deadline first: the one
+# whose room expires soonest is spent first, and the rest keep theirs. That
+# drains a 5h window already running before starting a new clock elsewhere,
+# and uses weekly room that's about to reset before room that will keep.
+#   1  has room on every limit that counts, by when that room starts to
+#      expire (expiry), then by how much room it has (auto_key)
+#   4  has room, but less than AUTO_ROOM percent, most room first
 #   7  a Console account under its cap. It bills the API, so it comes after
 #      every plan account and is only used when those are full or unreachable.
 #   8  full, or as good as, by when it frees up
@@ -1382,19 +1435,42 @@ auto_class() {
   elif (( us[i] == 3 || room <= 1 )); then
     cls[i]=8 ck[i]=$(( uf[i] ? uf[i] : sr[i] ? sr[i] : wkr[i] ))
   elif (( room < AUTO_ROOM )); then cls[i]=4 ck[i]=$(( 100 - room ))
-  elif (( sr[i] )); then cls[i]=1 ck[i]=$sr[i]
-  elif (( wkr[i] && wkr[i] - EPOCHSECONDS < 86400 && ${wkp[i]:-0} <= 70 )); then cls[i]=2 ck[i]=$wkr[i]
-  else cls[i]=3 ck[i]=${wkp[i]:-0}
+  else expiry $i; cls[i]=1 ck[i]=$REPLY
+  fi
+}
+
+# Sets REPLY to account i's sort key: its class, then its place in your own
+# order while you've set one (oof set order), else its class's key with more
+# room first on a tie. Accounts your order leaves out come after the ones it
+# names, in oof's own order.
+auto_key() {
+  local i=$1 room=$(( AUTO_AT - tp[$1] )) p
+  (( room < 0 )) && room=0
+  if (( $#mine && cls[i] <= 4 )); then
+    p=${mine[(Ie)$rk[i]]}
+    (( p )) || p=999
+    REPLY="$cls[i]:${(l:12::0:)p}:${(l:12::0:)ck[i]}:$i"
+  else
+    REPLY="$cls[i]:${(l:12::0:)ck[i]}:${(l:3::0:)$(( 999 - room ))}:$i"
   fi
 }
 
 # Why account i sits where it does, in words.
 auto_why() {
   local i=$1 room=$(( AUTO_AT - tp[$1] ))
+  if (( $#mine && cls[i] <= 4 && ${mine[(Ie)$rk[i]]} )); then
+    print -r -- "it's number ${mine[(Ie)$rk[i]]} in your order, with $room% to go"
+    return
+  fi
   case $cls[i] in
-    1) print -r -- "its 5h window is already running with $room% to go and resets $(when $sr[i]), so that room gets used before it expires" ;;
-    2) print -r -- "its weekly limit resets $(when $wkr[i]) with $(( 100 - wkp[i] ))% unused, which would otherwise be lost" ;;
-    3) print -r -- "no 5h window running there, so this starts one (resets around $(strftime '%H:%M' $(( EPOCHSECONDS + 18000 ))))${wkp[i]:+, weekly at $wkp[i]%}" ;;
+    1)
+      if (( sr[i] && ck[i] == sr[i] )); then
+        print -r -- "its 5h window is already running with $room% to go, and that room is lost when it resets $(when $sr[i])"
+      elif (( ck[i] == wkr[i] )); then
+        print -r -- "its weekly limit resets $(when $wkr[i]) with $(( 100 - ${wkp[i]:-0} ))% unused, and that room is lost then"
+      else
+        print -r -- "nothing there resets soon, so this starts a 5h window (resets around $(strftime '%H:%M' $(( EPOCHSECONDS + 18000 ))))"
+      fi ;;
     4) print -r -- "only $room% to go there, but nothing has more" ;;
     7) print -r -- "it bills the API, so it's only used when every plan account is full or unreachable" ;;
     8) print -r -- "full$( (( ck[i] > EPOCHSECONDS )) && print ", frees up $(when $ck[i])")" ;;
@@ -1445,9 +1521,12 @@ auto_changes() {
   if (( us[i] == 2 )); then perr[$k]=$uw[i]; else perr[$k]=""; fi
 }
 
-# Moves to account t, logging why. $1 is t, $2 the reason to leave.
+# Moves to account t, logging why. $1 is t, $2 the reason to leave and $3
+# a short one for the notification. With $4 set to undo, the notification
+# offers to go back, which only makes sense when nothing forced the move.
 auto_switch() {
-  local t=$1 leave=$2 cur=$rk[c] i others=() n
+  local t=$1 leave=$2 why=$3 undo=${4-} cur=$rk[c] i others=() n first="" free=0
+  n=$(claude_pids | wc -l | tr -d ' ')
   if (( dry )); then
     alog would "$A$B" "switch $(name_of "$cur") → $(label "$rk[t]") ${D}(dry run)${R}"
   else
@@ -1467,7 +1546,18 @@ auto_switch() {
     good[$rk[t]]=$slot_seen
     switched=$EPOCHSECONDS lastcur=$rk[t] chosen=""
     alog switch "$A$B" "$(name_of "$cur") → $(label "$rk[t]")"
-    notify "$(name_of "$cur") → $(name_of "$rk[t]"): $leave"
+    if (( rb[t] )); then
+      # the plan account that frees up first, for when this stops billing
+      for (( i = 1; i <= $#rk; i++ )); do
+        (( ! rb[i] && us[i] == 3 && uf[i] > EPOCHSECONDS && (! free || uf[i] < free) )) && free=$uf[i] first=$(name_of "$rk[i]")
+      done
+      notify api "Every plan is full" "" \
+        "Using $(name_of "$rk[t]")${first:+ until $first frees up $(when $free)}. This bills the API."
+    else
+      notify switch "Switched to $(name_of "$rk[t]")" "" \
+        "From $(name_of "$cur"). $why.$( (( n )) && print " Open Claude sessions follow within 30 seconds.")" \
+        "${undo:+$cur}"
+    fi
   fi
   amore "why: $leave"
   amore "picked $(name_of "$rk[t]"): $(auto_why $t)"
@@ -1475,7 +1565,6 @@ auto_switch() {
     (( i != t && i != c )) && others+=( "$(name_of "$rk[i]") ($(auto_why $i))" )
   done
   (( $#others )) && amore "${D}passed over: ${(j:; :)others}${R}"
-  n=$(claude_pids | wc -l | tr -d ' ')
   (( n && ! dry )) && amore "${D}$n open claude session$( (( n > 1 )) && print s) move to $(name_of "$rk[t]") on their next request, within about 30 seconds${R}"
   return 0
 }
@@ -1517,30 +1606,40 @@ auto_awake() {
 # room, and offers account $1 if it has any. auto_bar shows the offer in the
 # menu bar with a Switch button.
 auto_low() {
-  local b=$1 nm=$(name_of "$rk[c]")
-  if   (( rb[c] && us[c] < 3 )); then lowtext="$nm bills the API."
-  elif (( us[c] == 2 )); then lowtext="$nm's login doesn't work any more."
-  elif (( us[c] == 3 )); then lowtext="$nm is at its limit."
-  else                        lowtext="$nm has used $tp[c]%."; fi
+  local b=$1 nm=$(name_of "$rk[c]") head body resets="" rst=0
+  if   (( rb[c] && us[c] < 3 )); then head="$nm bills the API"
+  elif (( us[c] == 2 )); then head="$nm's login doesn't work any more"
+  elif (( us[c] == 3 )); then head="$nm is at its limit"
+  else                        head="$nm is at $tp[c]%"; fi
+  # when the limit that ran low comes back
+  if (( ! rb[c] && us[c] != 2 )); then
+    if [[ $tl[c] == Session* ]]; then rst=$sr[c]; else rst=$wkr[c]; fi
+    (( us[c] == 3 && uf[c] )) && rst=$uf[c]
+    (( rst > EPOCHSECONDS )) && resets="Resets $(when $rst). "
+  fi
   lowfor=$rk[c] lowid="$rk[c]:$EPOCHSECONDS" lowto=""
   if (( b && cls[b] <= 4 )); then
     lowto=$rk[b]
-    lowtext+=" $(name_of "$rk[b]") has the most room."
+    body="$(name_of "$rk[b]") has the most room"
+    lowtext="$head. $body."
     alog low "$Y" "$lowtext"
     amore "auto switching is off, so it's up to you. $(name_of "$rk[b]"): $(auto_why $b)"
   else
-    lowtext+=" Every other account is full or unreachable."
+    body="Every other account is full or unreachable"
+    lowtext="$head. $body."
     alog low "$RED" "$lowtext"
   fi
-  notify "$lowtext"
+  notify low "$head" "" "$resets$body." "$lowto"
 }
 
 # One round: check, log, decide, and set nap to the seconds until the next.
 auto_tick() {
-  local cur c i k b leave="" api_leave=0 hard=0 pace="" hold tok col nm
+  local cur c i k b leave="" why="" api_leave=0 hard=0 pace="" hold tok col nm
   local -F rs=0 rw=0 h proj=0 x eta=0 e
   local -i age=0
   local -a due keys toks fresh ferr tp tl sp sr wkp wkr cls ck
+  # your own order while you've set one (oof set order), else empty
+  local -a mine=( ${(s:,:)$(setting order)} )
   auto_settings
   auto_awake
   # nothing hangs on the exact moment with switching off, so look half as often
@@ -1575,7 +1674,15 @@ auto_tick() {
     auto_class $i
     auto_changes $i
     (( us[i] == 2 )) || wend[$rk[i]]=$sr[i]
-    keys+=( "$cls[i]:${(l:12::0:)ck[i]}:$i" )
+    auto_key $i; keys+=( "$REPLY" )
+    # say once that a saved login is gone, and again only if it worked in between
+    if (( us[i] == 2 )) && needs_signin "$uw[i]"; then
+      [[ -n ${signin[$rk[i]]} ]] || (( dry )) \
+        || notify signin "$(name_of "$rk[i]") needs to sign in" "" "Its saved login stopped working, so oof skips it for now." "$rk[i]"
+      signin[$rk[i]]=1
+    else
+      signin[$rk[i]]=""
+    fi
   done
   order=( ${${(o)keys}##*:} )
 
@@ -1628,16 +1735,19 @@ auto_tick() {
   done
   alog check "$D" "${(j: · :)toks}"
 
-  # reasons to leave the active account now. hard is set for the ones that
-  # are already true, not just projected.
+  # reasons to leave the active account now, and why, a short one for the
+  # notification. hard is set for the ones that are already true, not just
+  # projected.
   if (( us[c] == 2 )); then
-    [[ $uw[c] == *(rejected|no saved)* ]] && leave="its login doesn't work any more (${uw[c]%%.*})" hard=1
+    [[ $uw[c] == *(rejected|no saved)* ]] && leave="its login doesn't work any more (${uw[c]%%.*})" hard=1 \
+      why="Its login stopped working"
   elif (( us[c] == 3 )); then
-    leave="it's at its limit ($tl[c] $tp[c]%)" hard=1
+    leave="it's at its limit ($tl[c] $tp[c]%)" hard=1 why="$tl[c] limit reached"
   elif (( tp[c] >= AUTO_AT )); then
-    leave="$tl[c] is at $tp[c]%, and the switch point is $AUTO_AT%" hard=1
+    leave="$tl[c] is at $tp[c]%, and the switch point is $AUTO_AT%" hard=1 why="$tl[c] reached $tp[c]%"
   elif (( proj >= AUTO_AT )); then
     leave="$tl[c] is at $tp[c]% and rising ~$(printf '%.1f' $(( rs > rw ? rs : rw )))%/min, so it would pass $AUTO_AT% before the next check"
+    why="$tl[c] at $tp[c]% and filling fast"
   fi
 
   b=0
@@ -1668,7 +1778,7 @@ auto_tick() {
       keys=()
       for (( i = 1; i <= $#rk; i++ )); do
         auto_class $i
-        keys+=( "$cls[i]:${(l:12::0:)ck[i]}:$i" )
+        auto_key $i; keys+=( "$REPLY" )
       done
       order=( ${${(o)keys}##*:} )
       b=0
@@ -1676,11 +1786,12 @@ auto_tick() {
     fi
     if (( api_leave && b && cls[b] <= 4 )); then
       leave="bills the API, and $(name_of "$rk[b]") still has plan room"
+      why="Back on a plan, so the API stops billing"
     fi
     # Class 7 is a Console account. Only step onto it when the leave is already
     # real (a plan is full), not because a window elsewhere looks attractive.
     if [[ -n $leave ]] && (( b && (cls[b] <= 4 || (hard && cls[b] == 7)) )); then
-      auto_switch $b "$(name_of "$cur") $leave" && lasthold=""
+      auto_switch $b "$(name_of "$cur") $leave" "$why" && lasthold=""
     elif [[ -n $leave ]]; then
       hold="every other account is full or unreachable"
       (( b && cls[b] == 8 && ck[b] > EPOCHSECONDS )) && hold+=". $(name_of "$rk[b]") frees up first, $(when $ck[b])"
@@ -1690,12 +1801,16 @@ auto_tick() {
         lasthold=$hold
       fi
     fi
-  elif (( b && ! sr[c] && us[c] < 2 && EPOCHSECONDS - switched >= 600 )) \
-       && [[ $cur != $chosen ]] && (( cls[b] == 1 || (cls[b] == 2 && cls[c] == 3) )); then
-    # the active account is idle, so its next message would start a new 5h
-    # clock while another account's headroom runs out unused. An account you
-    # picked yourself is left alone for this, and only left once it runs low.
-    auto_switch $b "$(name_of "$cur") has no 5h window running, so the next message there would start a new 5h clock"
+  elif (( ! $#mine && b && ! sr[c] && us[c] < 2 && EPOCHSECONDS - switched >= 600 )) \
+       && [[ $cur != $chosen ]] \
+       && (( cls[b] == 1 && ck[b] - EPOCHSECONDS < 86400 && (cls[c] > 1 || ck[b] + 1800 < ck[c]) )); then
+    # The active account is idle, so moving costs nothing, while another
+    # account's room runs out within a day and sooner than this one's. An
+    # account you picked yourself is left alone for this, and only left once
+    # it runs low, and so is everything while you've set your own order.
+    if (( sr[b] && ck[b] == sr[b] )); then why="Using a 5h window that's already running"
+    else why="Using weekly room before it resets $(when $ck[b])"; fi
+    auto_switch $b "$(name_of "$cur") has no 5h window running, and $(name_of "$rk[b]")'s room expires sooner" "$why" undo
   else
     lasthold=""
   fi
@@ -1718,10 +1833,11 @@ bar_source() {
   cat <<'SWIFT'
 // oof auto's menu bar widget. oof starts it with its own pid and path, and
 // sends it a line of JSON on stdin after every check (auto_bar in oof lists
-// the fields). Everything it does, it does by running oof itself, so the menu
-// and the CLI always agree. It quits when oof does.
+// the fields). Everything it does, it does by running oof itself, so the menu,
+// the Settings window and the CLI always agree. It quits when oof does.
 import AppKit
 import SwiftUI
+import UserNotifications
 
 struct Limit: Decodable {
   let label: String
@@ -1730,6 +1846,7 @@ struct Limit: Decodable {
   let tone: String
   let note: String
   let main: Bool
+  let resetAt: Int?
   // oof sends what's left. Shown as used, like Claude Code's /usage.
   var used: Int? { left.map { 100 - $0 } }
 }
@@ -1748,31 +1865,44 @@ struct Account: Decodable {
   let stale: Bool
   let rate: String
   let eta: String
+  let perMin: Double?
+  let etaSec: Int?
   let resetAt: Int?
   let resetWindow: Int?
+  let freeAt: Int?
+  let signin: Bool?
   let cap: String?
   let capInput: String?
   let spent: String?
   let capFrom: Int?
   let limits: [Limit]
-  // a full account would only be switched away from again
-  var pickable: Bool { !active && left != 0 }
-  var main: Limit? { limits.first(where: \.main) }
-  var session: Limit? { limits.first(where: { $0.group == "session" }) }
   var used: Int? { left.map { 100 - $0 } }
+  var full: Bool { left == 0 }
+  var signedOut: Bool { signin ?? false }
+  // a full account would only be switched away from again
+  var pickable: Bool { !active && left != 0 && !signedOut }
 }
 
-// What oof set shows, plus the models that have limits of their own.
+// What oof set shows, plus the models that have limits of their own. The
+// widget changes these by running oof set, and shows the change at once.
 struct Settings: Decodable {
-  let auto: Bool
-  let at: Int
-  let model: String
-  let notify: Bool
-  let login: Bool
-  let awake: Bool
+  var auto: Bool
+  var at: Int
+  var model: String
+  var notify: Bool
+  var login: Bool
+  var awake: Bool
   let log: String
   let claudeModel: String
   let models: [String]
+  var menubar: String?
+  var color: String?
+  var notifySwitch: Bool?
+  var notifyLow: Bool?
+  var notifySignin: Bool?
+  var notifySound: Bool?
+  // your own order's keys, best first, while you've set one
+  var mine: [String]?
 }
 
 // With auto switching off, oof's word that the active account ran out, and
@@ -1789,32 +1919,126 @@ struct Update: Decodable {
   var accounts: [Account]
   var settings: Settings?
   var alert: Offer?
+  // every account's key, best first, as oof auto ranks them
+  var order: [String]?
 }
+
+// oof's notify, on a line of its own. kind is switch, api, low or signin, and
+// to is the account its button acts on: the one to undo back to, the one a
+// low notice offers, or the one to sign in again. It's empty for no button.
+struct Notice: Decodable {
+  let id: String
+  let kind: String
+  let title: String
+  let subtitle: String
+  let body: String
+  let to: String
+  let toName: String
+  let sound: Bool?
+}
+
+struct NoticeLine: Decodable { let notice: Notice }
 
 let args = CommandLine.arguments
 let oof = pid_t(args.count > 1 ? args[1] : "") ?? 0
 let script = args.count > 2 ? args[2] : nil
-let menuFont = NSFont.menuFont(ofSize: 0)
-let rowFont = NSFont.systemFont(ofSize: menuFont.pointSize - 1)
-let digitFont = NSFont.monospacedDigitSystemFont(ofSize: rowFont.pointSize, weight: .regular)
+let menuWidth: CGFloat = 340
+let gist = "https://gist.github.com/ankushKun/cd27fb07b0f06be99d4181b40309103d"
 
-// oof's tones, g, y and r, as colours. Anything else is nil: a limit that
-// doesn't apply to your model, or plain text.
-func color(_ tone: String) -> NSColor? {
+// ---------------------------------------------------------------- look
+
+func rgb(_ hex: Int, _ a: CGFloat = 1) -> NSColor {
+  NSColor(srgbRed: CGFloat(hex >> 16 & 255) / 255, green: CGFloat(hex >> 8 & 255) / 255,
+          blue: CGFloat(hex & 255) / 255, alpha: a)
+}
+
+// One colour for light appearances and another for dark ones.
+func pair(_ light: Int, _ dark: Int) -> NSColor {
+  NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? rgb(dark) : rgb(light) }
+}
+
+// oof's palette. Ember is the brand, tide is time, and sage, amber and coral
+// say how much room is left. The *Text shades are for words, so they read.
+enum Ink {
+  static let ember = pair(0xD2693F, 0xE0805E)
+  static let emberText = pair(0xA04B2B, 0xF3A585)
+  static let emberFill = rgb(0xB9572F)
+  static let tide = rgb(0x3F86B8)
+  static let time = pair(0x2B87B8, 0x6CB8E0)
+  static let ok = pair(0x35A764, 0x8BD3A0)
+  static let okText = pair(0x1F7A45, 0x9ADDB0)
+  static let warn = pair(0xE0A21E, 0xF2C46D)
+  static let warnText = pair(0x8A5A00, 0xF5CF85)
+  static let full = pair(0xDC4F40, 0xF27A6B)
+  static let fullText = pair(0xB23527, 0xF79486)
+}
+
+// oof's tones, g, y and r, as a ring colour and as a text colour. Anything
+// else is nil: a limit that doesn't apply to your model, or plain text.
+func ring(_ tone: String) -> NSColor? {
   switch tone {
-  case "g": .systemGreen
-  case "y": .systemYellow
-  case "r": .systemRed
+  case "g": Ink.ok
+  case "y": Ink.warn
+  case "r": Ink.full
   default: nil
   }
 }
 
-func paint(_ tone: String, or plain: Color) -> Color {
-  color(tone).map { Color(nsColor: $0) } ?? plain
+func words(_ tone: String) -> NSColor? {
+  switch tone {
+  case "g": Ink.okText
+  case "y": Ink.warnText
+  case "r": Ink.fullText
+  default: nil
+  }
+}
+
+func color(_ c: NSColor?, or plain: Color = .secondary) -> Color {
+  c.map { Color(nsColor: $0) } ?? plain
 }
 
 func width(_ s: String, _ font: NSFont) -> CGFloat {
   ceil((s as NSString).size(withAttributes: [.font: font]).width)
+}
+
+// "4h 34m", "24m", "<1m" or "2d 3h" for a number of seconds.
+func spaced(_ sec: Int) -> String {
+  let s = max(0, sec)
+  if s >= 86400 { return "\(s / 86400)d \(s % 86400 / 3600)h" }
+  if s >= 3600 {
+    let m = s % 3600 / 60
+    return m == 0 ? "\(s / 3600)h" : "\(s / 3600)h \(m)m"
+  }
+  if s >= 60 { return "\(s / 60)m" }
+  return "<1m"
+}
+
+let clockFormat: DateFormatter = {
+  let f = DateFormatter()
+  f.dateFormat = "HH:mm"
+  return f
+}()
+
+let dayFormat: DateFormatter = {
+  let f = DateFormatter()
+  f.dateFormat = "d MMM"
+  return f
+}()
+
+func clock(_ epoch: Int) -> String { clockFormat.string(from: Date(timeIntervalSince1970: TimeInterval(epoch))) }
+func shortDate(_ epoch: Int) -> String { dayFormat.string(from: Date(timeIntervalSince1970: TimeInterval(epoch))) }
+
+// "$12.40" as "$12", for small spaces. Under ten dollars keeps its cents.
+func dollars(_ s: String) -> String {
+  guard let v = Double(s.filter { $0.isNumber || $0 == "." }) else { return s }
+  return v < 10 ? String(format: "$%.2f", v) : "$\(Int(v.rounded()))"
+}
+
+// oof's notes are clauses like "this login has expired". As a sentence.
+func sentence(_ s: String) -> String {
+  guard let first = s.first else { return s }
+  let t = first.uppercased() + s.dropFirst()
+  return t.hasSuffix(".") ? t : t + "."
 }
 
 // Short display name for each account: its alias if set, else its email local
@@ -1845,32 +2069,17 @@ func names(_ accounts: [Account]) -> [String: String] {
   }, uniquingKeysWith: { a, _ in a })
 }
 
-func compactDuration(_ sec: Int) -> String {
-  let s = max(0, sec)
-  if s >= 86400 { return "\(s / 86400)d" }
-  if s >= 3600 { return "\(Int((Double(s) / 3600.0).rounded()))h" }
-  if s >= 60 { return "\(s / 60)m" }
-  if s > 0 { return "<1m" }
-  return "--"
-}
-
-func mediumDuration(_ sec: Int) -> String {
-  let s = max(0, sec)
-  if s >= 86400 { return "\(s / 86400)d\(s % 86400 / 3600)h" }
-  if s >= 3600 {
-    let m = (s % 3600) / 60
-    return m == 0 ? "\(s / 3600)h" : "\(s / 3600)h\(m)m"
+// The account oof would move to next: the best ranked one with room. A
+// Console account without a cap has no percent, but has room all the same.
+func nextAccount(_ u: Update) -> Account? {
+  let room = u.accounts.filter { $0.pickable && ($0.left != nil || $0.api) }
+  for key in u.order ?? [] {
+    if let a = room.first(where: { $0.key == key }) { return a }
   }
-  if s >= 60 { return "\(s / 60)m" }
-  if s > 0 { return "<1m" }
-  return "now"
+  return room.filter { !$0.api }.min { ($0.used ?? 100) < ($1.used ?? 100) } ?? room.first
 }
 
-func shortDate(_ epoch: Int) -> String {
-  let f = DateFormatter()
-  f.dateFormat = "d MMM"
-  return f.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
-}
+// ---------------------------------------------------------------- menu bar
 
 let cup = NSImage(systemSymbolName: "cup.and.heat.waves.fill", accessibilityDescription: "Keeping the display awake")
 
@@ -1887,122 +2096,132 @@ func drawSymbol(_ image: NSImage?, in rect: NSRect) {
   tinted.draw(in: rect)
 }
 
-func drawCircleGauge(center: NSPoint, diameter: CGFloat, stroke: CGFloat,
-                     fraction: Double, color: NSColor, text: String,
-                     dashed: Bool = false, dimText: Bool = false) {
-  let r = (diameter - stroke) / 2
-  let trackRect = NSRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
-  let track = NSBezierPath(ovalIn: trackRect)
-  track.lineWidth = stroke
-  NSColor.labelColor.withAlphaComponent(0.22).setStroke()
+// One of the badge's rings: a faint track, then an arc from twelve o'clock.
+func drawRing(center: NSPoint, radius: CGFloat, line: CGFloat, fraction: Double, color: NSColor,
+              dashedTrack: Bool = false, faint: Bool = false) {
+  let track = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
+  track.lineWidth = line
+  if dashedTrack { track.setLineDash([2.2, 2.27], count: 2, phase: 0) }
+  NSColor.labelColor.withAlphaComponent(0.3).setStroke()
   track.stroke()
-
-  let f = min(1.0, max(0.0, fraction))
-  if f > 0.005 {
-    let arc = NSBezierPath()
-    arc.lineWidth = stroke
-    arc.lineCapStyle = .round
-    if dashed { arc.setLineDash([2.5, 2.5], count: 2, phase: 0) }
-    arc.appendArc(withCenter: center, radius: r, startAngle: 90, endAngle: 90 - 360 * CGFloat(f), clockwise: true)
-    color.setStroke()
-    arc.stroke()
-  }
-
-  let innerWidth = diameter - stroke * 2 - 2
-  var fontSize: CGFloat = text.count >= 3 ? 6.0 : 7.2
-  var font = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .bold)
-  while fontSize > 5.0 && width(text, font) > innerWidth {
-    fontSize -= 0.5
-    font = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .bold)
-  }
-  let tc = dimText ? NSColor.secondaryLabelColor : NSColor.labelColor
-  let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: tc]
-  let sz = (text as NSString).size(withAttributes: attrs)
-  let x = center.x - sz.width / 2
-  let y = center.y + font.descender - font.capHeight / 2
-  (text as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: attrs)
+  let f = min(1, max(0, fraction))
+  guard f > 0.005 else { return }
+  let arc = NSBezierPath()
+  arc.lineWidth = line
+  arc.lineCapStyle = .round
+  arc.appendArc(withCenter: center, radius: radius, startAngle: 90, endAngle: 90 - 360 * CGFloat(f), clockwise: true)
+  (faint ? color.withAlphaComponent(0.55) : color).setStroke()
+  arc.stroke()
 }
 
-func drawPill(_ text: String, at origin: NSPoint, height: CGFloat) -> CGFloat {
-  let font = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
-  let sz = (text as NSString).size(withAttributes: [.font: font])
-  let padX: CGFloat = 5
-  let pillW = ceil(sz.width) + padX * 2
-  let rect = NSRect(x: origin.x, y: origin.y, width: pillW, height: height)
-  NSColor.labelColor.withAlphaComponent(0.14).setFill()
-  NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).fill()
-  let y = rect.midY + font.descender - font.capHeight / 2
-  (text as NSString).draw(at: NSPoint(x: rect.minX + padX, y: y),
-                          withAttributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor])
-  return pillW
+// A bigger ring with its figure inside, for the numbers style.
+func drawFigureRing(center: NSPoint, fraction: Double, color: NSColor, text: String, textColor: NSColor,
+                    dashedTrack: Bool = false, faint: Bool = false) {
+  let d: CGFloat = 19.5
+  let line: CGFloat = 2.2
+  drawRing(center: center, radius: (d - line) / 2, line: line, fraction: fraction, color: color,
+           dashedTrack: dashedTrack, faint: faint)
+  let inner = d - line * 2 - 2
+  var size: CGFloat = text.count >= 3 ? 6.2 : 7.4
+  var font = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .bold)
+  while size > 5 && width(text, font) > inner {
+    size -= 0.4
+    font = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .bold)
+  }
+  let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: textColor]
+  let w = (text as NSString).size(withAttributes: attrs).width
+  (text as NSString).draw(at: NSPoint(x: center.x - w / 2, y: center.y + font.descender - font.capHeight / 2),
+                          withAttributes: attrs)
 }
 
-// The menu bar item: optional awake cup, short account name, and two 20pt
-// circular gauges (usage % and time left to reset). Uncapped Console accounts
-// show an API pill instead of empty rings; capped Console accounts show their
-// spend % ring alongside the API pill.
-func badge(_ a: Account, name: String, awake: Bool, now: Date) -> NSImage {
-  let height: CGFloat = 21
-  let ringDia: CGFloat = 19.5
-  let stroke: CGFloat = 2.2
-  let ringGap: CGFloat = 4
-  let lead: CGFloat = awake ? 16 : 0
-  let nameFont = NSFont.systemFont(ofSize: 12, weight: .medium)
-  let nameW = width(name, nameFont)
-  let showApiPill = a.api
-  let hasUsage = a.used != nil
-  let apiPillFont = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
-  let apiPillW = showApiPill ? (ceil(width("API", apiPillFont)) + 10) : 0
+// "4h", "24m" or "2d", the time left to fit inside a small ring. Whole units
+// only, rounded down, so it never says there's more time than there is.
+func compact(_ sec: Int) -> String {
+  let s = max(0, sec)
+  if s >= 86400 { return "\(s / 86400)d" }
+  if s >= 3600 { return "\(s / 3600)h" }
+  if s >= 60 { return "\(s / 60)m" }
+  return "<1m"
+}
 
-  var totalW = lead + nameW
-  if hasUsage || !a.api {
-    totalW += 6 + ringDia
-    if !a.api {
-      totalW += ringGap + ringDia
-    } else if showApiPill {
-      totalW += ringGap + apiPillW
-    }
-  } else if showApiPill {
-    totalW += 6 + apiPillW
+// The menu bar item: an optional awake cup, the account's short name and how
+// much it has used, then two rings like the o's in oof's name: the session
+// used, and the time left until it resets. style is rings, name, full, or
+// numbers (bigger rings with their figures inside). With color "always" both
+// rings are coloured, and with "low" only once the account runs low.
+func badgeImage(_ a: Account, name: String, style: String, color tint: String, awake: Bool, now: Date) -> NSImage {
+  let height: CGFloat = 22
+  let t = Int(now.timeIntervalSince1970)
+  let low = a.tone == "y" || a.tone == "r"
+  let coloured = tint == "always" || low
+  var used = Double(a.used ?? 0) / 100
+  var usedColor: NSColor = coloured ? (ring(a.tone) ?? .labelColor) : .labelColor
+  let timeColor: NSColor = coloured ? Ink.time : .labelColor
+  var rem: Int?
+  var timeLeft = 0.0
+  if !a.api, let rst = a.resetAt, let win = a.resetWindow, win > 0, rst > t {
+    rem = rst - t
+    timeLeft = Double(rst - t) / Double(win)
   }
-
-  return NSImage(size: NSSize(width: ceil(totalW), height: height), flipped: false) { rect in
-    if awake { drawSymbol(cup, in: NSRect(x: 0, y: (height - 12) / 2, width: 12, height: 12)) }
-    let nameY = rect.midY + nameFont.descender - nameFont.capHeight / 2
-    (name as NSString).draw(at: NSPoint(x: lead, y: nameY),
-                            withAttributes: [.font: nameFont, .foregroundColor: NSColor.labelColor])
-
-    var cursor = lead + nameW + 6
-    if let used = a.used {
-      let c1 = NSPoint(x: cursor + ringDia / 2, y: rect.midY)
-      drawCircleGauge(center: c1, diameter: ringDia, stroke: stroke,
-                      fraction: Double(min(max(used, 0), 100)) / 100.0,
-                      color: color(a.tone) ?? .labelColor,
-                      text: "\(used)", dashed: a.stale)
-      cursor += ringDia + ringGap
-    } else if !a.api {
-      let c1 = NSPoint(x: cursor + ringDia / 2, y: rect.midY)
-      drawCircleGauge(center: c1, diameter: ringDia, stroke: stroke,
-                      fraction: 0, color: .secondaryLabelColor,
-                      text: "!", dimText: true)
-      cursor += ringDia + ringGap
+  var value = a.used.map { "\($0)%" } ?? "!"
+  var valueColor: NSColor = low ? (words(a.tone) ?? .labelColor) : .labelColor
+  var figure = a.used.map(String.init) ?? "!"
+  var figureColor: NSColor = .labelColor
+  if a.api {
+    value = a.spent.map(dollars) ?? "API"
+    if a.cap == nil {
+      used = 0
+      figure = "$"
     }
+  }
+  if a.signedOut {
+    value = "!"
+    valueColor = Ink.fullText
+    usedColor = Ink.full
+    used = 0
+    figure = "!"
+    figureColor = Ink.fullText
+  } else if a.used == nil && !a.api {
+    valueColor = .secondaryLabelColor
+    figureColor = .secondaryLabelColor
+  }
+  let numbers = style == "numbers"
+  let showName = style != "rings"
+  let showValue = style == "full"
+  let nameFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+  let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+  let lead: CGFloat = awake ? 18 : 0
+  let fig: CGFloat = 19.5
+  let rings: CGFloat = numbers ? (a.api ? fig : fig * 2 + 3) : 30
+  var total = lead + rings
+  if showName { total += width(name, nameFont) + 6 }
+  if showValue { total += width(value, valueFont) + 6 }
 
-    if !a.api {
-      let c2 = NSPoint(x: cursor + ringDia / 2, y: rect.midY)
-      if let rst = a.resetAt, let win = a.resetWindow, win > 0 {
-        let rem = max(0, rst - Int(now.timeIntervalSince1970))
-        let frac = Double(rem) / Double(win)
-        drawCircleGauge(center: c2, diameter: ringDia, stroke: stroke,
-                        fraction: frac, color: .systemTeal,
-                        text: compactDuration(rem))
-      } else {
-        drawCircleGauge(center: c2, diameter: ringDia, stroke: stroke,
-                        fraction: 0, color: .secondaryLabelColor,
-                        text: "--", dimText: true)
+  return NSImage(size: NSSize(width: ceil(total), height: height), flipped: false) { rect in
+    if awake { drawSymbol(cup, in: NSRect(x: 0, y: (height - 13) / 2, width: 13, height: 13)) }
+    var x = lead
+    if showName {
+      (name as NSString).draw(at: NSPoint(x: x, y: rect.midY + nameFont.descender - nameFont.capHeight / 2),
+                              withAttributes: [.font: nameFont, .foregroundColor: NSColor.labelColor])
+      x += width(name, nameFont) + 6
+    }
+    if showValue {
+      (value as NSString).draw(at: NSPoint(x: x, y: rect.midY + valueFont.descender - valueFont.capHeight / 2),
+                               withAttributes: [.font: valueFont, .foregroundColor: valueColor])
+      x += width(value, valueFont) + 6
+    }
+    if numbers {
+      drawFigureRing(center: NSPoint(x: x + fig / 2, y: rect.midY), fraction: used, color: usedColor,
+                     text: figure, textColor: figureColor, dashedTrack: a.signedOut, faint: a.stale)
+      if !a.api {
+        drawFigureRing(center: NSPoint(x: x + fig * 1.5 + 3, y: rect.midY), fraction: timeLeft, color: timeColor,
+                       text: rem.map(compact) ?? "--", textColor: rem == nil ? .secondaryLabelColor : .labelColor)
       }
-    } else if showApiPill {
-      _ = drawPill("API", at: NSPoint(x: cursor, y: (height - 15) / 2), height: 15)
+    } else {
+      drawRing(center: NSPoint(x: x + 7.5, y: rect.midY), radius: 5.7, line: 2, fraction: used,
+               color: usedColor, dashedTrack: a.signedOut, faint: a.stale)
+      drawRing(center: NSPoint(x: x + 22.5, y: rect.midY), radius: 5.7, line: 2, fraction: timeLeft,
+               color: timeColor)
     }
     return true
   }
@@ -2011,314 +2230,29 @@ func badge(_ a: Account, name: String, awake: Bool, now: Date) -> NSImage {
 func badgeTooltip(_ a: Account, now: Date) -> String {
   var parts = [a.email.isEmpty ? a.name : a.email]
   if !a.plan.isEmpty { parts[0] += " (\(a.plan))" }
-  if let used = a.used {
-    if a.api, let spent = a.spent, let cap = a.cap {
-      parts.append("\(used)% · est. \(spent) of \(cap)")
-    } else {
-      parts.append("\(used)% used")
-    }
+  if a.signedOut {
+    parts.append("needs signing in again")
   } else if a.api {
-    parts.append(a.note.isEmpty ? "API · no cap" : a.note)
+    if let spent = a.spent { parts.append("est. \(spent)\(a.cap.map { " of \($0)" } ?? "")") }
+    else { parts.append("API, no cap") }
+  } else if let used = a.used {
+    parts.append("\(used)% of its session used")
   }
-  if let rst = a.resetAt {
-    let rem = max(0, rst - Int(now.timeIntervalSince1970))
-    parts.append(rem > 0 ? "resets in \(mediumDuration(rem))" : "resetting now")
+  if let rst = a.resetAt, !a.api {
+    let rem = rst - Int(now.timeIntervalSince1970)
+    if rem > 0 { parts.append("resets in \(spaced(rem))") }
   }
   if a.stale && !a.note.isEmpty { parts.append(a.note) }
   return parts.joined(separator: " · ")
 }
 
-struct RingGauge: View {
-  let fraction: Double
-  let color: Color
-  let text: String
-  var size: CGFloat = 44
-  var lineWidth: CGFloat = 4
-  var dashed: Bool = false
-  var dimText: Bool = false
-
-  var body: some View {
-    let clamped = min(1.0, max(0.0, fraction))
-    let fontSize: CGFloat = size >= 40 ? (text.count >= 4 ? 9.5 : 11) : (text.count >= 3 ? 6.2 : 7.2)
-    ZStack {
-      Circle()
-        .stroke(.primary.opacity(0.16), lineWidth: lineWidth)
-      if clamped > 0.005 {
-        Circle()
-          .trim(from: 0, to: clamped)
-          .stroke(color, style: StrokeStyle(
-            lineWidth: lineWidth,
-            lineCap: .round,
-            dash: dashed ? [3, 3] : []
-          ))
-          .rotationEffect(.degrees(-90))
-      }
-      Text(text)
-        .font(.system(size: fontSize, weight: .bold).monospacedDigit())
-        .foregroundStyle(dimText ? .secondary : .primary)
-        .lineLimit(1)
-        .minimumScaleFactor(0.7)
-    }
-    .frame(width: size, height: size)
-    .animation(.easeOut(duration: 0.35), value: clamped)
-  }
-}
-
-struct Meter: View {
-  let used: Int?
-  let tone: String
-  let height: CGFloat
-  var body: some View {
-    GeometryReader { g in
-      ZStack(alignment: .leading) {
-        Capsule().fill(.quaternary)
-        if let used, used > 0 {
-          Capsule()
-            .fill(paint(tone, or: .secondary))
-            .frame(width: max(g.size.height, g.size.width * CGFloat(min(used, 100)) / 100))
-        }
-      }
-    }
-    .frame(minWidth: 90, maxWidth: .infinity, minHeight: height, maxHeight: height)
-    .animation(.easeOut(duration: 0.35), value: used)
-    .accessibilityElement()
-    .accessibilityLabel(used.map { "\($0) percent used" } ?? "usage unknown")
-  }
-}
+// ---------------------------------------------------------------- views
 
 // The latest line from oof plus a clock date for live reset countdowns.
 final class Model: ObservableObject {
   @Published var u = Update(note: "Checking…", accounts: [])
   @Published var now = Date()
-}
-
-// The account in use: header with plan badge and pace, dual 44pt hero rings
-// (or Console spend card with cap actions), then remaining limits.
-struct HeroView: View {
-  @ObservedObject var model: Model
-  let setCap: (Account) -> Void
-  let resetCap: (Account) -> Void
-  let clearCap: (Account) -> Void
-
-  var body: some View {
-    let u = model.u
-    VStack(alignment: .leading, spacing: 8) {
-      if let a = u.accounts.first(where: \.active) {
-        hero(a, shortName: names(u.accounts)[a.key] ?? a.name, at: u.settings?.at)
-      } else {
-        Text(u.note).foregroundStyle(.secondary).fixedSize()
-      }
-    }
-    .font(Font(menuFont))
-    .padding(.horizontal, 14)
-    .padding(.top, 8)
-    .padding(.bottom, 6)
-  }
-
-  @ViewBuilder func hero(_ a: Account, shortName: String, at: Int?) -> some View {
-    let pace = detail(a, at: at)
-    VStack(alignment: .leading, spacing: 2) {
-      HStack(alignment: .center, spacing: 6) {
-        Text(shortName).font(.system(size: 15, weight: .semibold)).fixedSize()
-        if !a.plan.isEmpty {
-          Text(a.plan)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(a.api ? Color.secondary : Color.accentColor)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1)
-            .background(Capsule().fill(a.api ? Color.primary.opacity(0.08) : Color.accentColor.opacity(0.15)))
-            .fixedSize()
-        }
-        Spacer(minLength: 16)
-        if !pace.isEmpty {
-          Text(pace)
-            .font(.system(size: 10.5).monospacedDigit())
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(RoundedRectangle(cornerRadius: 5).fill(.primary.opacity(0.06)))
-            .fixedSize()
-        } else if !a.note.isEmpty && !a.api {
-          Text(a.note)
-            .font(.system(size: 11))
-            .foregroundStyle(paint(a.noteTone, or: .secondary))
-            .fixedSize()
-        }
-      }
-      if !a.email.isEmpty && a.email != shortName {
-        HStack(spacing: 4) {
-          Text(a.email).foregroundStyle(.secondary)
-          if !a.note.isEmpty && !pace.isEmpty {
-            Text("· \(a.note)").foregroundStyle(paint(a.noteTone, or: .secondary))
-          }
-        }
-        .font(.system(size: 11))
-        .fixedSize()
-      }
-    }
-
-    if a.api {
-      apiHero(a)
-    } else if a.used != nil || a.resetAt != nil {
-      planHero(a)
-    }
-
-    let subLimits = a.api ? [] : remainingLimits(a)
-    if !subLimits.isEmpty {
-      let labelWidth = subLimits.map { width($0.label, rowFont) }.max() ?? 0
-      let noteWidth = subLimits.map { width($0.note, rowFont) }.max() ?? 0
-      VStack(alignment: .leading, spacing: 5) {
-        ForEach(Array(subLimits.enumerated()), id: \.offset) { _, l in
-          HStack(spacing: 8) {
-            Text(l.label)
-              .foregroundStyle(l.tone.isEmpty ? .secondary : .primary)
-              .fixedSize()
-              .frame(minWidth: labelWidth, alignment: .leading)
-            Meter(used: l.used, tone: l.tone, height: 5)
-            Text(l.used.map { "\($0)%" } ?? "")
-              .font(Font(digitFont))
-              .foregroundStyle(paint(l.tone, or: .secondary))
-              .fixedSize()
-              .frame(minWidth: width("100%", digitFont), alignment: .trailing)
-            Text(l.note)
-              .foregroundStyle(.secondary)
-              .fixedSize()
-              .frame(minWidth: noteWidth, alignment: .leading)
-          }
-        }
-      }
-      .font(Font(rowFont))
-      .padding(.top, 2)
-    }
-  }
-
-  @ViewBuilder func planHero(_ a: Account) -> some View {
-    let featuredLabel = a.main?.group == "weekly" && a.used == 100 ? a.main?.label ?? "Weekly" : (a.session?.label ?? "Session")
-    let usedVal = a.used ?? 0
-    let leftVal = max(0, 100 - usedVal)
-    HStack(spacing: 14) {
-      HStack(spacing: 10) {
-        RingGauge(
-          fraction: a.used.map { Double($0) / 100.0 } ?? 0,
-          color: paint(a.tone, or: .secondary),
-          text: a.used.map { "\($0)%" } ?? "--",
-          size: 44, lineWidth: 4, dashed: a.stale, dimText: a.used == nil
-        )
-        VStack(alignment: .leading, spacing: 1) {
-          Text(featuredLabel).font(.system(size: 11.5, weight: .semibold)).fixedSize()
-          Text(a.used != nil ? "\(leftVal)% left" : "unknown")
-            .font(.system(size: 10.5).monospacedDigit())
-            .foregroundStyle(.secondary)
-            .fixedSize()
-        }
-      }
-      .frame(maxWidth: .infinity, alignment: .leading)
-
-      HStack(spacing: 10) {
-        if let rst = a.resetAt, let win = a.resetWindow, win > 0 {
-          let rem = max(0, rst - Int(model.now.timeIntervalSince1970))
-          RingGauge(
-            fraction: Double(rem) / Double(win),
-            color: Color(nsColor: .systemTeal),
-            text: mediumDuration(rem),
-            size: 44, lineWidth: 4
-          )
-          VStack(alignment: .leading, spacing: 1) {
-            Text("Resets in").font(.system(size: 11.5, weight: .semibold)).fixedSize()
-            Text(win >= 86400 ? "of 7d window" : "of 5h window")
-              .font(.system(size: 10.5))
-              .foregroundStyle(.secondary)
-              .fixedSize()
-          }
-        } else {
-          RingGauge(
-            fraction: 0,
-            color: .secondary,
-            text: "--",
-            size: 44, lineWidth: 4, dimText: true
-          )
-          VStack(alignment: .leading, spacing: 1) {
-            Text("Window").font(.system(size: 11.5, weight: .semibold)).fixedSize()
-            Text("idle")
-              .font(.system(size: 10.5))
-              .foregroundStyle(.secondary)
-              .fixedSize()
-          }
-        }
-      }
-      .frame(maxWidth: .infinity, alignment: .leading)
-    }
-    .padding(10)
-    .background(RoundedRectangle(cornerRadius: 8).fill(.primary.opacity(0.05)))
-  }
-
-  @ViewBuilder func apiHero(_ a: Account) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 12) {
-        if let used = a.used {
-          RingGauge(
-            fraction: Double(used) / 100.0,
-            color: paint(a.tone, or: .secondary),
-            text: "\(used)%",
-            size: 44, lineWidth: 4
-          )
-        }
-        VStack(alignment: .leading, spacing: 2) {
-          if let cap = a.cap {
-            Text("est. \(a.spent ?? "$0.00") of \(cap)")
-              .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-              .fixedSize()
-            Text(a.capFrom.map { "local meter since \(shortDate($0))" } ?? "local spend cap")
-              .font(.system(size: 10.5))
-              .foregroundStyle(.secondary)
-              .fixedSize()
-          } else {
-            Text(a.spent.map { "est. \($0) used · no cap" } ?? "API · no cap set")
-              .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-              .fixedSize()
-            Text("bills Console · used only when plans are full")
-              .font(.system(size: 10.5))
-              .foregroundStyle(.secondary)
-              .fixedSize()
-          }
-        }
-        Spacer(minLength: 8)
-      }
-      HStack(spacing: 6) {
-        Button(a.cap != nil ? "Edit Cap…" : "Set Cap…") { setCap(a) }
-          .buttonStyle(.bordered)
-          .controlSize(.small)
-        if a.cap != nil || a.spent != nil {
-          Button("Reset Meter") { resetCap(a) }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-        }
-        if a.cap != nil {
-          Button("Clear Cap") { clearCap(a) }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-        }
-      }
-    }
-    .padding(10)
-    .background(RoundedRectangle(cornerRadius: 8).fill(.primary.opacity(0.05)))
-  }
-
-  func remainingLimits(_ a: Account) -> [Limit] {
-    let featuredWeekly = a.main?.group == "weekly" && a.used == 100
-    return a.limits.filter { l in
-      if featuredWeekly { return l.label != a.main?.label }
-      return l.group != "session"
-    }
-  }
-
-  // "+0.4%/min · 90% in ~45m"
-  func detail(_ a: Account, at: Int?) -> String {
-    var parts: [String] = []
-    if !a.rate.isEmpty { parts.append(a.rate) }
-    if !a.eta.isEmpty { parts.append(at.map { "\($0)% in ~\(a.eta)" } ?? "~\(a.eta) left") }
-    return parts.joined(separator: " · ")
-  }
+  var nowSec: Int { Int(now.timeIntervalSince1970) }
 }
 
 // @State is a macro, and the command line tools come without its plugin
@@ -2326,7 +2260,418 @@ final class Hover: ObservableObject {
   @Published var on = false
 }
 
-// One line for every other account, with a 22pt mini ring, plan pill, and status.
+// What the views ask the widget to do.
+final class Acts {
+  var pick: (String) -> Void = { _ in }
+  var set: (String, String, (inout Settings) -> Void) -> Void = { _, _, _ in }
+  var rename: (Account, String) -> Void = { _, _ in }
+  var cap: (Account, String) -> Void = { _, _ in }
+  var editCap: (Account) -> Void = { _ in }
+  var resetCap: (Account) -> Void = { _ in }
+  var remove: (Account) -> Void = { _ in }
+  var signIn: () -> Void = {}
+  var openLog: () -> Void = {}
+  var help: () -> Void = {}
+}
+
+// A gauge ring: a faint track, an arc from twelve o'clock, and what sits inside.
+struct Gauge<Inside: View>: View {
+  let fraction: Double
+  let tint: Color
+  var size: CGFloat = 68
+  var line: CGFloat = 6.5
+  var dashed = false
+  let inside: Inside
+
+  init(fraction: Double, tint: Color, size: CGFloat = 68, line: CGFloat = 6.5, dashed: Bool = false,
+       @ViewBuilder inside: () -> Inside) {
+    self.fraction = fraction
+    self.tint = tint
+    self.size = size
+    self.line = line
+    self.dashed = dashed
+    self.inside = inside()
+  }
+
+  var body: some View {
+    let f = min(1, max(0, fraction))
+    ZStack {
+      Circle()
+        .inset(by: line / 2)
+        .stroke(Color.primary.opacity(0.1), style: StrokeStyle(lineWidth: line, dash: dashed ? [line * 0.85, line] : []))
+      if f > 0.005 {
+        Circle()
+          .inset(by: line / 2)
+          .trim(from: 0, to: f)
+          .stroke(tint, style: StrokeStyle(lineWidth: line, lineCap: .round))
+          .rotationEffect(.degrees(-90))
+      }
+      inside
+    }
+    .frame(width: size, height: size)
+    .animation(.easeOut(duration: 0.35), value: f)
+  }
+}
+
+// "9%" or "4h 34m", the numbers big and the units small.
+struct Figure: View {
+  let parts: [(text: String, unit: Bool)]
+  var size: CGFloat = 20
+  var tint: Color = .primary
+
+  var body: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 0.5) {
+      ForEach(Array(parts.enumerated()), id: \.offset) { i, p in
+        Text(p.text)
+          .font(.system(size: p.unit ? max(9.5, size * 0.58) : size, weight: .semibold, design: .rounded))
+          .foregroundStyle(p.unit ? Color.secondary : tint)
+          .padding(.leading, i > 0 && !p.unit ? 3 : 0)
+      }
+    }
+    .monospacedDigit()
+    .fixedSize()
+  }
+}
+
+// Time left inside a ring: the bigger unit large and the smaller one under
+// it, "3h" over "10m", so it reads at a glance and never crowds the ring.
+struct TimeLeft: View {
+  let sec: Int
+
+  var parts: (big: String, unit: String, small: String?) {
+    let s = max(0, sec)
+    if s >= 86400 {
+      let h = s % 86400 / 3600
+      return ("\(s / 86400)", "d", h > 0 ? "\(h)h" : nil)
+    }
+    if s >= 3600 {
+      let m = s % 3600 / 60
+      return ("\(s / 3600)", "h", m > 0 ? "\(m)m" : nil)
+    }
+    if s >= 60 { return ("\(s / 60)", "m", nil) }
+    return ("<1", "m", nil)
+  }
+
+  var body: some View {
+    let p = parts
+    VStack(spacing: -2) {
+      Figure(parts: [(p.big, false), (p.unit, true)], size: p.small == nil ? 20 : 18)
+      if let small = p.small {
+        Text(small)
+          .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+          .monospacedDigit()
+          .foregroundStyle(.secondary)
+      }
+    }
+    .padding(.top, p.small == nil ? 0 : 2)
+  }
+}
+
+// A ring with its caption under it.
+struct Captioned<Inside: View>: View {
+  let caption: String
+  let inside: Inside
+  init(_ caption: String, @ViewBuilder inside: () -> Inside) {
+    self.caption = caption
+    self.inside = inside()
+  }
+  var body: some View {
+    VStack(spacing: 6) {
+      inside
+      Text(caption).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+    }
+  }
+}
+
+struct Pill: View {
+  let text: String
+  var body: some View {
+    Text(text)
+      .font(.system(size: 10.5, weight: .semibold))
+      .foregroundStyle(.secondary)
+      .padding(.horizontal, 7)
+      .frame(height: 18)
+      .background(Capsule().fill(Color.primary.opacity(0.07)))
+      .fixedSize()
+  }
+}
+
+// How far through its week a weekly limit is, for the tick on its bar.
+func weekElapsed(_ l: Limit, now: Int) -> Double? {
+  guard l.group == "weekly", let rst = l.resetAt, rst > now else { return nil }
+  return min(1, max(0, 1 - Double(rst - now) / 604800))
+}
+
+// An iOS style switch drawn by hand. A menu's window is never key, so AppKit
+// would draw a real one greyed out there.
+struct PillSwitch: ToggleStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    let on = configuration.isOn
+    return ZStack(alignment: on ? .trailing : .leading) {
+      Capsule().fill(on ? Color(nsColor: Ink.ember) : Color.primary.opacity(0.18))
+      Circle()
+        .fill(Color.white)
+        .shadow(color: .black.opacity(0.28), radius: 1.2, y: 0.6)
+        .padding(2)
+    }
+    .frame(width: 34, height: 20)
+    .contentShape(Capsule())
+    .onTapGesture { configuration.isOn.toggle() }
+    .animation(.spring(response: 0.25, dampingFraction: 0.85), value: on)
+    .accessibilityRepresentation { Toggle(isOn: configuration.$isOn) { configuration.label } }
+  }
+}
+
+// Capsule buttons for the menu and the offer, drawn by hand for the same
+// reason as PillSwitch: filled in ember for the one to press, soft otherwise.
+struct Capsuled: ButtonStyle {
+  var filled = false
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .font(.system(size: 12, weight: filled ? .semibold : .medium))
+      .foregroundStyle(filled ? Color.white : Color.primary)
+      .padding(.horizontal, 12)
+      .frame(height: 24)
+      .background(Capsule().fill(filled ? Color(nsColor: Ink.emberFill) : Color.primary.opacity(0.1)))
+      .opacity(configuration.isPressed ? 0.75 : 1)
+      .contentShape(Capsule())
+  }
+}
+
+// The system switch in oof's colour, for the Settings window, where it's key.
+// Tinting the whole window would colour its buttons and menus too.
+struct EmberSwitch: ToggleStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    Toggle(configuration).toggleStyle(.switch).tint(Color(nsColor: Ink.ember))
+  }
+}
+
+// A limit as a slim bar, with a tick for how far through its week it is.
+struct Bar: View {
+  let used: Int?
+  let tone: String
+  let marker: Double?
+
+  var body: some View {
+    GeometryReader { g in
+      ZStack(alignment: .leading) {
+        Capsule().fill(Color.primary.opacity(0.1))
+        if let used, used > 0 {
+          Capsule()
+            .fill(color(ring(tone)))
+            .frame(width: max(5, g.size.width * CGFloat(min(used, 100)) / 100))
+        }
+        if let marker {
+          RoundedRectangle(cornerRadius: 1)
+            .fill(Color.primary.opacity(0.5))
+            .frame(width: 1.5, height: 10)
+            .offset(x: g.size.width * CGFloat(marker) - 0.75)
+        }
+      }
+    }
+    .frame(height: 5)
+    .animation(.easeOut(duration: 0.35), value: used)
+    .accessibilityElement()
+    .accessibilityLabel(used.map { "\($0) percent used" } ?? "usage unknown")
+  }
+}
+
+// The account in use: who it is, then two rings (session used, time to
+// reset) with what that means in words, then its other limits. A Console
+// account shows its spend instead, and a login that's gone a way to sign in.
+struct HeroView: View {
+  @ObservedObject var model: Model
+  let acts: Acts
+
+  var body: some View {
+    let u = model.u
+    Group {
+      if let a = u.accounts.first(where: \.active) {
+        let short = names(u.accounts)[a.key] ?? a.name
+        VStack(alignment: .leading, spacing: 16) {
+          header(a, short: short)
+          if a.api {
+            console(a)
+          } else if a.signedOut {
+            signin(a, short: short)
+          } else {
+            plan(a)
+            limits(a)
+          }
+        }
+      } else {
+        Text(u.note.isEmpty ? "Checking…" : sentence(u.note))
+          .foregroundStyle(.secondary)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+    .font(.system(size: 13))
+    .padding(.horizontal, 16)
+    .padding(.top, 12)
+    .padding(.bottom, 14)
+    .frame(width: menuWidth, alignment: .leading)
+  }
+
+  func header(_ a: Account, short: String) -> some View {
+    HStack(alignment: .top, spacing: 12) {
+      VStack(alignment: .leading, spacing: 1) {
+        Text(short).font(.system(size: 15, weight: .semibold))
+        if !a.email.isEmpty && a.email != short {
+          Text(a.email).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+        }
+      }
+      Spacer(minLength: 8)
+      if !a.plan.isEmpty { Pill(text: a.plan).padding(.top, 1) }
+    }
+  }
+
+  func words(title: String, body: String, tone: String) -> some View {
+    VStack(alignment: .leading, spacing: 3) {
+      Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(color(oofWords(tone), or: .primary))
+      Text(body).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+    .padding(.bottom, 18)
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  func plan(_ a: Account) -> some View {
+    let now = model.nowSec
+    let rem = (a.resetAt ?? 0) > now ? (a.resetAt ?? 0) - now : nil
+    let win = max(1, a.resetWindow ?? 18000)
+    let f = forecast(a, now: now)
+    return HStack(alignment: .center, spacing: 16) {
+      HStack(spacing: 10) {
+        Captioned("Session") {
+          Gauge(fraction: Double(a.used ?? 0) / 100, tint: color(ring(a.tone)), dashed: a.stale) {
+            if let used = a.used { Figure(parts: [("\(used)", false), ("%", true)]) }
+            else { Figure(parts: [("?", false)], tint: .secondary) }
+          }
+        }
+        Captioned("Reset") {
+          Gauge(fraction: rem.map { Double($0) / Double(win) } ?? 0, tint: color(Ink.time)) {
+            if let rem { TimeLeft(sec: rem) }
+            else { Figure(parts: [("\(win / 3600)", false), ("h", true)], tint: .secondary) }
+          }
+        }
+      }
+      words(title: f.title, body: f.body, tone: f.tone)
+    }
+  }
+
+  // The session in words: will it last, and if not, what happens when.
+  func forecast(_ a: Account, now: Int) -> (title: String, body: String, tone: String) {
+    let at = model.u.settings?.at ?? 99
+    let auto = model.u.settings?.auto ?? true
+    if a.full {
+      let when = a.freeAt ?? a.resetAt
+      return ("Full", when.map { "Frees up at \(clock($0))." } ?? "Waiting for it to reset.", "r")
+    }
+    guard let used = a.used else {
+      return ("Can’t read usage", a.note.isEmpty ? "oof tries again shortly." : sentence(a.note), "y")
+    }
+    guard let rst = a.resetAt, rst > now else { return ("Ready", "Its window starts on first use.", "g") }
+    let rem = rst - now
+    if let eta = a.etaSec, eta > 0, eta < rem {
+      if auto {
+        let to = nextAccount(model.u).map { names(model.u.accounts)[$0.key] ?? $0.name }
+        return ("Switching in ~\(spaced(eta))", to.map { "Moves to \($0) at \(at)%." } ?? "Every other account is full.", "y")
+      }
+      return ("Runs low in ~\(spaced(eta))", "It reaches \(at)% before the \(clock(rst)) reset.", "y")
+    }
+    if let r = a.perMin, r > 0 {
+      let proj = min(100, used + Int((r * Double(rem) / 60).rounded()))
+      return ("Lasts the window", "On pace for \(proj)% by the \(clock(rst)) reset.", proj >= at - 10 ? "y" : "g")
+    }
+    if used >= at - 10 { return ("Running low", "Resets at \(clock(rst)).", "y") }
+    return ("Lasts the window", "Resets at \(clock(rst)).", "g")
+  }
+
+  @ViewBuilder func limits(_ a: Account) -> some View {
+    let rows = a.limits.filter { $0.group != "session" }
+    let now = model.nowSec
+    if !rows.isEmpty {
+      VStack(alignment: .leading, spacing: 11) {
+        ForEach(Array(rows.enumerated()), id: \.offset) { _, l in
+          VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+              Text(l.label).foregroundStyle(l.tone.isEmpty ? Color.secondary : Color.primary).lineLimit(1)
+              Spacer(minLength: 10)
+              if let used = l.used {
+                Text("\(used)%").fontWeight(.medium)
+                  .foregroundStyle(used >= 75 ? color(oofWords(l.tone), or: .primary) : .primary)
+              }
+              Text(l.note).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .font(.system(size: 12))
+            .monospacedDigit()
+            Bar(used: l.used, tone: l.tone, marker: weekMarker(l, now: now))
+          }
+        }
+      }
+    }
+  }
+
+  func weekMarker(_ l: Limit, now: Int) -> Double? { weekElapsed(l, now: now) }
+
+  func console(_ a: Account) -> some View {
+    let now = model.nowSec
+    let plans = model.u.accounts.filter { !$0.api && !$0.active }
+    let shown = names(model.u.accounts)
+    var line = "Used only while every plan is full."
+    if plans.contains(where: { $0.pickable && $0.left != nil }) {
+      line = "A plan has room again, so oof moves back on its next check."
+    } else if let first = plans.compactMap({ p in p.freeAt.map { (p, $0) } }).min(by: { $0.1 < $1.1 }), first.1 > now {
+      line = "Every plan is full. \(shown[first.0.key] ?? first.0.name) frees up in \(spaced(first.1 - now))."
+    }
+    let spent = a.spent.map(dollars) ?? "$0"
+    return VStack(alignment: .leading, spacing: 14) {
+      HStack(alignment: .center, spacing: 16) {
+        Captioned(a.cap.map { "of \(dollars($0))" } ?? "no cap") {
+          Gauge(fraction: a.cap != nil ? Double(a.used ?? 0) / 100 : 0, tint: color(ring(a.tone))) {
+            Figure(parts: [("$", true), (String(spent.dropFirst()), false)], size: spent.count > 4 ? 16 : 20)
+          }
+        }
+        words(title: "Billing the API", body: line, tone: "y")
+      }
+      HStack(spacing: 6) {
+        Button(a.cap != nil ? "Edit Cap…" : "Set Cap…") { acts.editCap(a) }
+        if a.cap != nil || a.spent != nil { Button("Reset Meter") { acts.resetCap(a) } }
+        Spacer(minLength: 8)
+        if let from = a.capFrom {
+          Text("Est. since \(shortDate(from))").font(.system(size: 11.5)).foregroundStyle(.secondary)
+        }
+      }
+      .buttonStyle(Capsuled())
+    }
+  }
+
+  func signin(_ a: Account, short: String) -> some View {
+    HStack(alignment: .center, spacing: 16) {
+      Captioned("Signed out") {
+        Gauge(fraction: 0, tint: .clear, dashed: true) {
+          Text("!").font(.system(size: 24, weight: .bold, design: .rounded)).foregroundStyle(color(Ink.fullText))
+        }
+      }
+      VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 3) {
+          Text("Sign in to use \(short)").font(.system(size: 13, weight: .semibold))
+          Text(a.note.isEmpty ? "Its saved login stopped working." : sentence(a.note))
+            .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        Button("Sign In…") { acts.signIn() }
+          .buttonStyle(Capsuled(filled: true))
+      }
+      .padding(.bottom, 18)
+      .frame(maxWidth: .infinity, alignment: .leading)
+    }
+  }
+}
+
+// words() is a method name in HeroView, so the tone helper goes by this too.
+func oofWords(_ tone: String) -> NSColor? { words(tone) }
+
+// One line for every other account: its ring, name and plan, then what
+// matters about it. Clicking one with room switches to it.
 struct RowsView: View {
   @ObservedObject var model: Model
   let pick: (String) -> Void
@@ -2334,105 +2679,637 @@ struct RowsView: View {
   var body: some View {
     let u = model.u
     let shown = names(u.accounts)
-    let others = u.accounts.filter { !$0.active }
-    let right = others.map { rowNote($0) }
-    let nameWidth = others.map { width(shown[$0.key] ?? $0.name, menuFont) }.max() ?? 0
-    let noteWidth = right.map { width($0, rowFont) }.max() ?? 0
-    VStack(alignment: .leading, spacing: 2) {
-      ForEach(Array(zip(others, right).enumerated()), id: \.element.0.key) { _, pair in
-        Row(a: pair.0, name: shown[pair.0.key] ?? pair.0.name, right: pair.1,
-            nameWidth: nameWidth, noteWidth: noteWidth, pick: pick)
+    let next = nextAccount(u)?.key
+    let auto = u.settings?.auto ?? true
+    VStack(spacing: 1) {
+      ForEach(u.accounts.filter { !$0.active }, id: \.key) { a in
+        Row(a: a, name: shown[a.key] ?? a.name, next: a.key == next, auto: auto, now: model.nowSec, pick: pick)
       }
     }
-    .font(Font(menuFont))
     .padding(.horizontal, 6)
     .padding(.vertical, 3)
-  }
-
-  func rowNote(_ a: Account) -> String {
-    if a.api {
-      if let cap = a.cap { return "est. \(a.spent ?? "$0.00") / \(cap)" }
-      if let spent = a.spent, spent != "$0.00" { return "est. \(spent) · no cap" }
-      return "no cap"
-    }
-    if !a.note.isEmpty {
-      if a.stale, let mainNote = a.main?.note, !mainNote.isEmpty { return "\(a.note) · \(mainNote)" }
-      return a.note
-    }
-    return a.main?.note ?? ""
+    .frame(width: menuWidth)
   }
 }
 
 struct Row: View {
   let a: Account
   let name: String
-  let right: String
-  let nameWidth: CGFloat
-  let noteWidth: CGFloat
+  let next: Bool
+  let auto: Bool
+  let now: Int
   let pick: (String) -> Void
   @StateObject private var hover = Hover()
 
   var body: some View {
-    HStack(spacing: 8) {
-      if a.api && a.used == nil {
-        RingGauge(fraction: 0, color: .secondary, text: "API", size: 22, lineWidth: 2, dimText: true)
-      } else {
-        RingGauge(
-          fraction: a.used.map { Double($0) / 100.0 } ?? 0,
-          color: paint(a.tone, or: .secondary),
-          text: a.used.map { "\($0)" } ?? "!",
-          size: 22, lineWidth: 2.2, dashed: a.stale, dimText: a.used == nil
-        )
+    let on = hover.on && a.pickable
+    let n = note(hovered: on)
+    HStack(spacing: 10) {
+      Gauge(fraction: a.api && a.cap == nil ? 0 : Double(a.used ?? 0) / 100,
+            tint: a.signedOut ? .secondary : color(ring(a.tone)), size: 28, line: 2.5, dashed: a.signedOut) {
+        Text(glyph)
+          .font(.system(size: glyph.count >= 3 ? 9 : 10.5, weight: .bold, design: .rounded))
+          .monospacedDigit()
+          .foregroundStyle(a.full || a.signedOut ? color(Ink.fullText) : .primary)
       }
-      HStack(spacing: 5) {
-        Text(name).fixedSize()
-        if !a.plan.isEmpty {
-          Text(a.plan)
-            .font(.system(size: 9.5, weight: .medium))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 4)
-            .padding(.vertical, 0.5)
-            .background(RoundedRectangle(cornerRadius: 4).fill(.primary.opacity(0.06)))
-            .fixedSize()
-        }
+      .opacity(a.full ? 0.62 : 1)
+      HStack(alignment: .firstTextBaseline, spacing: 7) {
+        Text(name).font(.system(size: 13, weight: .medium))
+        if !a.plan.isEmpty { Text(a.plan).font(.system(size: 11.5)).foregroundStyle(.secondary) }
       }
-      .frame(minWidth: nameWidth, alignment: .leading)
+      .lineLimit(1)
+      .opacity(a.full ? 0.62 : 1)
       Spacer(minLength: 10)
-      Text(right)
-        .font(Font(rowFont).monospacedDigit())
-        .foregroundStyle(paint(a.noteTone, or: .secondary))
-        .fixedSize()
-        .frame(minWidth: noteWidth, alignment: .trailing)
+      HStack(spacing: 4) {
+        Text(n.text)
+        if on { Image(systemName: "return").font(.system(size: 10, weight: .semibold)) }
+      }
+      .font(.system(size: 12, weight: n.weight))
+      .monospacedDigit()
+      .foregroundStyle(n.tint)
+      .lineLimit(1)
     }
-    .padding(.horizontal, 8)
-    .padding(.vertical, 5)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .opacity(a.left == 0 ? 0.72 : 1.0)
-    .background(RoundedRectangle(cornerRadius: 6).fill(hover.on && a.pickable ? Color.primary.opacity(0.1) : .clear))
+    .padding(.horizontal, 10)
+    .frame(height: 40)
+    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(on ? Color.primary.opacity(0.08) : .clear))
     .contentShape(Rectangle())
     .onHover { hover.on = $0 }
     .onTapGesture { if a.pickable { pick(a.key) } }
+    .accessibilityElement(children: .combine)
+    .accessibilityAddTraits(a.pickable ? .isButton : [])
+  }
+
+  var glyph: String {
+    if a.signedOut { return "!" }
+    if a.api { return "$" }
+    return a.used.map(String.init) ?? "?"
+  }
+
+  func note(hovered: Bool) -> (text: String, tint: Color, weight: Font.Weight) {
+    if hovered { return ("Switch", color(Ink.emberText), .semibold) }
+    if next { return (auto ? "Up next" : "Most room", color(Ink.emberText), .medium) }
+    if a.signedOut { return ("Sign in", color(Ink.fullText), .regular) }
+    if a.full {
+      if let free = a.freeAt, free > now { return ("Frees in \(spaced(free - now))", .secondary, .regular) }
+      return (a.note.isEmpty ? "Full" : a.note, .secondary, .regular)
+    }
+    if a.api {
+      if let cap = a.cap { return ("\(dollars(a.spent ?? "$0")) of \(dollars(cap))", .secondary, .regular) }
+      return (a.spent.map { "est. \(dollars($0))" } ?? "No cap", .secondary, .regular)
+    }
+    if a.stale && !a.note.isEmpty { return (a.note, color(Ink.warnText), .regular) }
+    if let left = a.left { return ("\(left)% left", .secondary, .regular) }
+    return (a.note.isEmpty ? "Unknown" : a.note, color(Ink.warnText), .regular)
   }
 }
 
+// Auto-switch and the awake cup, as switches that flip in place.
+struct ControlsView: View {
+  @ObservedObject var model: Model
+  let acts: Acts
+
+  var body: some View {
+    let s = model.u.settings
+    let auto = s?.auto ?? false
+    let awake = s?.awake ?? false
+    VStack(spacing: 0) {
+      control("arrow.triangle.2.circlepath", title: "Auto-switch",
+              sub: auto ? "At \(s?.at ?? 99)%" : "Off, notifies only", on: auto) { on in
+        acts.set("auto", on ? "on" : "off") { $0.auto = on }
+      }
+      control("cup.and.heat.waves", title: "Keep display awake", sub: awake ? "While oof runs" : "Off", on: awake) { on in
+        acts.set("awake", on ? "on" : "off") { $0.awake = on }
+      }
+    }
+    .padding(.horizontal, 6)
+    .padding(.vertical, 3)
+    .frame(width: menuWidth)
+  }
+
+  // A plain symbol, as menus show them, in a column as wide as the account
+  // rings above so their centres line up.
+  func control(_ symbol: String, title: String, sub: String, on: Bool,
+               change: @escaping (Bool) -> Void) -> some View {
+    HStack(spacing: 10) {
+      Image(systemName: symbol)
+        .font(.system(size: 15))
+        .foregroundStyle(.secondary)
+        .frame(width: 28)
+      VStack(alignment: .leading, spacing: 1) {
+        Text(title).font(.system(size: 13))
+        Text(sub).font(.system(size: 11.5)).foregroundStyle(.secondary)
+      }
+      Spacer(minLength: 8)
+      Toggle(title, isOn: Binding(get: { on }, set: change))
+        .toggleStyle(PillSwitch())
+    }
+    .padding(.horizontal, 10)
+    .frame(height: 44)
+  }
+}
+
+// With auto switching off, the offer that hangs off the menu bar item: how
+// full the account in use is, and the one with the most room.
 struct OfferView: View {
   let o: Offer
+  @ObservedObject var model: Model
   let take: () -> Void
   let dismiss: () -> Void
+
   var body: some View {
-    VStack(alignment: .trailing, spacing: 12) {
-      Text(o.text).fixedSize()
-      HStack {
-        Button("Dismiss", action: dismiss)
+    let u = model.u
+    let shown = names(u.accounts)
+    let a = u.accounts.first(where: \.active)
+    let to = u.accounts.first { $0.key == o.to }
+    let first = o.text.split(separator: ".", maxSplits: 1).first.map(String.init) ?? o.text
+    let title = a.flatMap { a in a.used.map { "\(shown[a.key] ?? a.name) is at \($0)%" } } ?? first
+    let rem = a.flatMap { $0.resetAt }.map { $0 - model.nowSec }
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 12) {
+        Gauge(fraction: Double(a?.used ?? 0) / 100, tint: color(ring(a?.tone ?? "r")), size: 42, line: 4) {
+          Text(a?.used.map(String.init) ?? "!")
+            .font(.system(size: 12.5, weight: .bold, design: .rounded))
+            .monospacedDigit()
+        }
+        VStack(alignment: .leading, spacing: 2) {
+          Text(title).font(.system(size: 13.5, weight: .semibold))
+          if let rem, rem > 0 {
+            Text("Resets in \(spaced(rem))").font(.system(size: 12)).foregroundStyle(.secondary)
+          }
+        }
+      }
+      if let to {
+        HStack(spacing: 10) {
+          Gauge(fraction: Double(to.used ?? 0) / 100, tint: color(ring(to.tone)), size: 24, line: 2.3) {
+            Text(to.used.map(String.init) ?? "?").font(.system(size: 9.5, weight: .bold, design: .rounded)).monospacedDigit()
+          }
+          Text(shown[to.key] ?? to.name).fontWeight(.medium)
+          if !to.plan.isEmpty { Text(to.plan).font(.system(size: 11.5)).foregroundStyle(.secondary) }
+          Spacer(minLength: 8)
+          Text("Most room").font(.system(size: 12, weight: .medium)).foregroundStyle(color(Ink.emberText))
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 38)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.06)))
+      } else {
+        Text("Every other account is full or unreachable.").font(.system(size: 12)).foregroundStyle(.secondary)
+      }
+      HStack(spacing: 6) {
+        Spacer()
+        Button(o.to.isEmpty ? "OK" : "Not Now", action: dismiss).buttonStyle(Capsuled())
         if !o.to.isEmpty {
-          Button("Switch to \(o.toName)", action: take).keyboardShortcut(.defaultAction)
+          Button("Switch to \(o.toName)", action: take)
+            .buttonStyle(Capsuled(filled: true))
+            .keyboardShortcut(.defaultAction)
         }
       }
     }
-    .font(Font(menuFont))
+    .font(.system(size: 13))
     .padding(14)
+    .frame(width: 300)
   }
 }
+
+// ---------------------------------------------------------------- settings
+
+enum Page: String, CaseIterable, Identifiable {
+  case general, switching, accounts, notifications, menubar, about
+  var id: String { rawValue }
+  var title: String {
+    switch self {
+    case .general: "General"
+    case .switching: "Switching"
+    case .accounts: "Accounts"
+    case .notifications: "Notifications"
+    case .menubar: "Menu Bar"
+    case .about: "About"
+    }
+  }
+  // the toolbar's symbol, as Safari's and Mail's settings show theirs
+  var symbol: String {
+    switch self {
+    case .general: "gearshape"
+    case .switching: "arrow.triangle.2.circlepath"
+    case .accounts: "person.2"
+    case .notifications: "bell.badge"
+    case .menubar: "menubar.rectangle"
+    case .about: "info.circle"
+    }
+  }
+
+  // Each pane's size with this many accounts. The window takes it on, as
+  // Apple's settings windows do, so nothing needs scrolling or resizing.
+  func size(_ accounts: Int) -> NSSize {
+    switch self {
+    case .general: NSSize(width: 600, height: 190)
+    case .switching: NSSize(width: 600, height: CGFloat(250 + 43 * max(2, accounts)))
+    case .accounts: NSSize(width: 680, height: CGFloat(max(440, 90 + 43 * accounts)))
+    case .notifications: NSSize(width: 600, height: 245)
+    case .menubar: NSSize(width: 600, height: 330)
+    case .about: NSSize(width: 600, height: 360)
+    }
+  }
+}
+
+// Where the Settings window is, and what's being typed into it.
+final class Nav: ObservableObject {
+  @Published var account: String?
+  @Published var name = ""
+  @Published var cap = ""
+}
+
+// The Settings window's panes, switched from its toolbar. The window takes
+// each pane's size, keeping its top edge where it is, and the pane shown is
+// remembered for next time.
+final class PaneTabs: NSTabViewController {
+  var accounts: () -> Int = { 0 }
+
+  func show(_ page: Page) {
+    if let i = Page.allCases.firstIndex(of: page), i != selectedTabViewItemIndex { selectedTabViewItemIndex = i }
+    fit(page)
+  }
+
+  // after accounts come or go while the window is open
+  func refit() {
+    let i = selectedTabViewItemIndex
+    if Page.allCases.indices.contains(i) { fit(Page.allCases[i]) }
+  }
+
+  override func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
+    super.tabView(tabView, didSelect: tabViewItem)
+    guard let id = tabViewItem?.identifier as? String, let page = Page(rawValue: id) else { return }
+    UserDefaults.standard.set(id, forKey: "settingsPane")
+    fit(page)
+  }
+
+  func fit(_ page: Page) {
+    guard let w = view.window, let content = w.contentView else { return }
+    let size = page.size(accounts())
+    let dw = size.width - content.frame.width
+    let dh = size.height - content.frame.height
+    guard dw != 0 || dh != 0 else { return }
+    var f = w.frame
+    f.size.width += dw
+    f.size.height += dh
+    f.origin.y -= dh
+    w.setFrame(f, display: true, animate: w.isVisible)
+  }
+}
+
+// One pane of the Settings window.
+struct SettingsView: View {
+  let page: Page
+  @ObservedObject var model: Model
+  @ObservedObject var nav: Nav
+  let acts: Acts
+
+  var body: some View {
+    Group {
+      switch page {
+      case .general: general
+      case .switching: switching
+      case .accounts: accounts
+      case .notifications: notifications
+      case .menubar: menubar
+      case .about: about
+      }
+    }
+    .toggleStyle(EmberSwitch())
+    .frame(width: page.size(model.u.accounts.count).width, height: page.size(model.u.accounts.count).height)
+  }
+
+  var s: Settings? { model.u.settings }
+
+  func flag(_ path: WritableKeyPath<Settings, Bool>, _ key: String) -> Binding<Bool> {
+    Binding(get: { model.u.settings?[keyPath: path] ?? false },
+            set: { v in acts.set(key, v ? "on" : "off") { $0[keyPath: path] = v } })
+  }
+
+  // a setting older versions of oof don't send, which is on until it's off
+  func flag(_ path: WritableKeyPath<Settings, Bool?>, _ key: String) -> Binding<Bool> {
+    Binding(get: { model.u.settings?[keyPath: path] ?? true },
+            set: { v in acts.set(key, v ? "on" : "off") { $0[keyPath: path] = v } })
+  }
+
+  var general: some View {
+    Form {
+      Section {
+        Toggle("Start at login", isOn: flag(\.login, "login"))
+        Toggle("Keep display awake", isOn: flag(\.awake, "awake"))
+      }
+      Section {
+        LabeledContent("Activity log") { Button("Show in Console") { acts.openLog() } }
+      }
+    }
+    .formStyle(.grouped)
+  }
+
+  var switching: some View {
+    let at = s?.at ?? 99
+    let choices = Array(Set([90, 95, 99, at])).sorted()
+    let claude = s?.claudeModel ?? ""
+    var models = (s?.models ?? []).filter { $0.lowercased() != claude.lowercased() }
+    let picked = s?.model ?? ""
+    if !["", "all"].contains(picked) && !models.contains(where: { $0.lowercased() == picked }) {
+      models.append(picked.capitalized)
+    }
+    return Form {
+      Section {
+        Toggle("Switch automatically", isOn: flag(\.auto, "auto"))
+        Picker("Switch at", selection: Binding(get: { at }, set: { v in acts.set("at", "\(v)") { $0.at = v } })) {
+          ForEach(choices, id: \.self) { Text("\($0)%").tag($0) }
+        }
+        .pickerStyle(.segmented)
+        .disabled(!(s?.auto ?? true))
+        Picker("Count limits for", selection: Binding(get: { picked }, set: { v in
+          acts.set("model", v.isEmpty ? "default" : v) { $0.model = v }
+        })) {
+          Text(claude.isEmpty ? "Claude’s default" : "\(claude.capitalized) (Claude’s default)").tag("")
+          ForEach(models, id: \.self) { Text($0).tag($0.lowercased()) }
+          Text("Every model").tag("all")
+        }
+      }
+      Section("Order") {
+        let mine = s?.mine ?? []
+        let list = ordered()
+        let next = nextAccount(model.u)?.key
+        Picker("Switch to", selection: Binding(get: { !mine.isEmpty },
+                                               set: { custom in setOrder(custom ? list.map(\.key) : []) })) {
+          Text("Automatic").tag(false)
+          Text("Custom").tag(true)
+        }
+        .pickerStyle(.segmented)
+        ForEach(Array(list.enumerated()), id: \.element.key) { i, a in
+          HStack(spacing: 10) {
+            Text("\(i + 1)").foregroundStyle(.secondary).monospacedDigit().frame(width: 14, alignment: .leading)
+            Gauge(fraction: a.api && a.cap == nil ? 0 : Double(a.used ?? 0) / 100, tint: color(ring(a.tone)),
+                  size: 22, line: 2.2, dashed: a.signedOut) { EmptyView() }
+            Text(names(model.u.accounts)[a.key] ?? a.name).fontWeight(.medium)
+            if !a.plan.isEmpty { Pill(text: a.plan) }
+            Spacer()
+            Text(orderNote(a, next: a.key == next))
+              .foregroundStyle(a.key == next ? color(Ink.emberText) : .secondary)
+              .monospacedDigit()
+            HStack(spacing: 0) {
+              Button { move(list, i, by: -1) } label: { Image(systemName: "chevron.up").frame(width: 22, height: 20) }
+                .disabled(i == 0)
+                .help("Move up")
+              Button { move(list, i, by: 1) } label: { Image(systemName: "chevron.down").frame(width: 22, height: 20) }
+                .disabled(i == list.count - 1)
+                .help("Move down")
+            }
+            .buttonStyle(.borderless)
+            .font(.system(size: 10, weight: .bold))
+          }
+        }
+      }
+    }
+    .formStyle(.grouped)
+  }
+
+  // Every account, in the order oof goes down: yours while you've set one,
+  // else the one oof auto ranks them in.
+  func ordered() -> [Account] {
+    let all = model.u.accounts
+    let mine = s?.mine ?? []
+    let keys = mine.isEmpty ? (model.u.order ?? []) : mine
+    let ranked = keys.compactMap { k in all.first { $0.key == k } }
+    return ranked + all.filter { a in !ranked.contains { $0.key == a.key } }
+  }
+
+  // Moving an account makes the order yours, starting from the one shown.
+  func move(_ list: [Account], _ i: Int, by step: Int) {
+    var keys = list.map(\.key)
+    guard keys.indices.contains(i + step) else { return }
+    keys.swapAt(i, i + step)
+    setOrder(keys)
+  }
+
+  // An empty order goes back to oof's own.
+  func setOrder(_ keys: [String]) {
+    acts.set("order", keys.isEmpty ? "auto" : keys.joined(separator: ","), { $0.mine = keys })
+  }
+
+  func orderNote(_ a: Account, next: Bool) -> String {
+    let now = model.nowSec
+    if a.active { return "In use" }
+    if next { return "Up next" }
+    if a.signedOut { return "Needs signing in" }
+    if a.full { return a.freeAt.map { $0 > now ? "Frees in \(spaced($0 - now))" : "Freeing up" } ?? "Full" }
+    if a.api { return "Bills the API" }
+    guard let left = a.left else { return a.note.isEmpty ? "Unknown" : a.note }
+    return "\(left)% left"
+  }
+
+  var accounts: some View {
+    let list = model.u.accounts
+    let chosen = list.first { $0.key == nav.account } ?? list.first(where: \.active) ?? list.first
+    return HStack(alignment: .top, spacing: 0) {
+      VStack(spacing: 0) {
+        List(list, id: \.key, selection: Binding(get: { chosen?.key }, set: { k in select(k) })) { a in
+          HStack(spacing: 10) {
+            Gauge(fraction: a.api && a.cap == nil ? 0 : Double(a.used ?? 0) / 100, tint: color(ring(a.tone)),
+                  size: 22, line: 2.2, dashed: a.signedOut) { EmptyView() }
+            VStack(alignment: .leading, spacing: 1) {
+              Text(names(list)[a.key] ?? a.name).fontWeight(.medium).lineLimit(1)
+              Text(a.active ? "In use" : a.plan).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+          }
+          .padding(.vertical, 2)
+          .tag(a.key)
+        }
+        .listStyle(.inset)
+        Divider()
+        HStack(spacing: 0) {
+          Button { acts.signIn() } label: { Image(systemName: "plus").frame(width: 24, height: 20) }
+            .help("Add Account")
+          Button { if let chosen { acts.remove(chosen) } } label: { Image(systemName: "minus").frame(width: 24, height: 20) }
+            .help("Remove Account")
+            .disabled(chosen?.active ?? true)
+          Spacer()
+        }
+        .buttonStyle(.borderless)
+        .padding(6)
+      }
+      .frame(width: 230)
+      .background(Color.primary.opacity(0.03))
+      Divider()
+      if let a = chosen { detail(a) } else {
+        Text("No accounts yet.").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
+    }
+    .onAppear { if nav.account == nil { select(chosen?.key) } }
+  }
+
+  func select(_ key: String?) {
+    nav.account = key
+    let a = model.u.accounts.first { $0.key == key }
+    nav.name = a.map { $0.name.contains("@") ? "" : $0.name } ?? ""
+    nav.cap = a?.capInput ?? ""
+  }
+
+  func detail(_ a: Account) -> some View {
+    Form {
+      Section {
+        HStack(spacing: 14) {
+          Gauge(fraction: a.api && a.cap == nil ? 0 : Double(a.used ?? 0) / 100, tint: color(ring(a.tone)),
+                size: 52, line: 4.5, dashed: a.signedOut) { EmptyView() }
+          VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 7) {
+              Text(names(model.u.accounts)[a.key] ?? a.name).font(.system(size: 17, weight: .semibold))
+              if !a.plan.isEmpty { Pill(text: a.plan) }
+            }
+            if !a.email.isEmpty { Text(a.email).font(.system(size: 12)).foregroundStyle(.secondary) }
+          }
+        }
+        .padding(.vertical, 4)
+      }
+      Section {
+        TextField("Short name", text: $nav.name, prompt: Text(a.email.isEmpty ? "work" : a.email))
+          .onSubmit { acts.rename(a, nav.name) }
+      }
+      Section("Usage") {
+        let rows = a.limits.filter { $0.group == "session" || $0.group == "weekly" }
+        if rows.isEmpty || a.signedOut || a.api {
+          LabeledContent("Usage", value: usage(a))
+        }
+        if !a.signedOut && !a.api {
+          ForEach(Array(rows.enumerated()), id: \.offset) { _, l in
+            LabeledContent {
+              HStack(spacing: 10) {
+                Bar(used: l.used, tone: l.tone, marker: weekElapsed(l, now: model.nowSec))
+                  .frame(width: 90)
+                Text(l.used.map { "\($0)%" } ?? "?")
+                  .monospacedDigit()
+                  .frame(minWidth: 36, alignment: .trailing)
+                Text(l.note == "idle" ? "Not started" : l.note.isEmpty ? "" : "Resets \(l.note)")
+                  .foregroundStyle(.secondary)
+                  .monospacedDigit()
+                  .frame(minWidth: 120, alignment: .leading)
+              }
+            } label: {
+              Text(l.label).foregroundStyle(l.tone.isEmpty ? Color.secondary : Color.primary)
+            }
+          }
+        }
+        if a.api {
+          TextField("Spend cap", text: $nav.cap, prompt: Text("No cap"))
+            .onSubmit { acts.cap(a, nav.cap) }
+          LabeledContent("Spend meter") { Button("Reset…") { acts.resetCap(a) } }
+        }
+        if a.signedOut {
+          LabeledContent("Login") { Button("Sign In…") { acts.signIn() } }
+        }
+      }
+      Section {
+        Button("Remove Account…", role: .destructive) { acts.remove(a) }
+          .disabled(a.active)
+      }
+    }
+    .formStyle(.grouped)
+  }
+
+  func usage(_ a: Account) -> String {
+    let now = model.nowSec
+    if a.signedOut { return "Signed out" }
+    if a.api {
+      return (a.spent.map { "est. \($0)" } ?? "Nothing yet") + (a.cap.map { " of \($0)" } ?? "")
+        + (a.capFrom.map { " since \(shortDate($0))" } ?? "")
+    }
+    if a.full { return a.freeAt.map { $0 > now ? "Full, frees in \(spaced($0 - now))" : "Full" } ?? "Full" }
+    guard let used = a.used else { return a.note.isEmpty ? "Unknown" : sentence(a.note) }
+    if let rst = a.resetAt, rst > now { return "\(used)% of session, resets in \(spaced(rst - now))" }
+    return "\(used)% of session"
+  }
+
+  var notifications: some View {
+    Form {
+      Section {
+        Toggle("Allow notifications", isOn: flag(\.notify, "notify"))
+      }
+      Section {
+        Toggle("When oof switches accounts", isOn: flag(\.notifySwitch, "notify-switch"))
+        Toggle("When an account runs low", isOn: flag(\.notifyLow, "notify-low"))
+        Toggle("When a login needs signing in", isOn: flag(\.notifySignin, "notify-signin"))
+        Toggle("Sound for running low", isOn: flag(\.notifySound, "notify-sound"))
+      }
+      .disabled(!(s?.notify ?? true))
+    }
+    .formStyle(.grouped)
+  }
+
+  var menubar: some View {
+    let style = s?.menubar ?? "full"
+    let tint = s?.color ?? "low"
+    let sample = model.u.accounts.first(where: \.active)
+    let short = sample.map { names(model.u.accounts)[$0.key] ?? $0.name } ?? "oof"
+    return Form {
+      Section("Show") {
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+          ForEach([("full", "Name, percent and rings"), ("numbers", "Name and numbered rings"),
+                   ("name", "Name and rings"), ("rings", "Rings only")], id: \.0) { id, label in
+            Button {
+              acts.set("menubar", id) { $0.menubar = id }
+            } label: {
+              VStack(spacing: 9) {
+                Group {
+                  if let sample {
+                    Image(nsImage: badgeImage(sample, name: short, style: id, color: tint, awake: false, now: model.now))
+                  } else {
+                    Text("oof")
+                  }
+                }
+                .frame(maxWidth: .infinity, minHeight: 40)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.06)))
+                Text(label).font(.system(size: 12, weight: .medium)).frame(maxWidth: .infinity, alignment: .leading)
+              }
+              .padding(9)
+              .contentShape(Rectangle())
+              .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(style == id ? Color(nsColor: Ink.ember) : Color.primary.opacity(0.1), lineWidth: style == id ? 2 : 1))
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(style == id ? .isSelected : [])
+          }
+        }
+        .padding(.vertical, 4)
+      }
+      Section {
+        Picker("Color the rings", selection: Binding(get: { tint }, set: { v in acts.set("color", v) { $0.color = v } })) {
+          Text("When running low").tag("low")
+          Text("Always").tag("always")
+        }
+        .pickerStyle(.segmented)
+      }
+    }
+    .formStyle(.grouped)
+  }
+
+  var about: some View {
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
+    return VStack(spacing: 14) {
+      Image(nsImage: NSApp.applicationIconImage)
+        .resizable()
+        .frame(width: 128, height: 128)
+      VStack(spacing: 3) {
+        Text("oof").font(.system(size: 20, weight: .bold))
+        Text("Version \(version)").font(.system(size: 12)).foregroundStyle(.secondary)
+      }
+      Text("Switch Claude Code accounts and keep the conversation going.")
+        .multilineTextAlignment(.center)
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: 340)
+      HStack(spacing: 8) {
+        Button("Open Log") { acts.openLog() }
+        Button("Command-Line Help") { acts.help() }
+      }
+      .padding(.top, 4)
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+}
+
+// ---------------------------------------------------------------- widget
 
 // A menu item that runs a closure. NSMenuItem only holds its target weakly,
 // so the item keeps it as its represented object.
@@ -2442,58 +3319,114 @@ final class Action: NSObject {
   @objc func go() { f() }
 }
 
-// macOS 27 hides menu item images unless an item asks for them. That's done
-// by selector so the widget still builds with older SDKs, which lack it.
-func icon(_ it: NSMenuItem, _ symbol: String?) {
-  guard let symbol else { return }
-  it.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-  if it.responds(to: NSSelectorFromString("setPreferredImageVisibility:")) {
-    it.setValue(1, forKey: "preferredImageVisibility")
-  }
-}
-
-func entry(_ title: String, symbol: String? = nil, on: Bool? = nil, enabled: Bool = true,
-           key: String = "", _ f: @escaping () -> Void) -> NSMenuItem {
+func entry(_ title: String, key: String = "", _ f: @escaping () -> Void) -> NSMenuItem {
   let a = Action(f)
   let it = NSMenuItem(title: title, action: #selector(Action.go), keyEquivalent: key)
   it.target = a
   it.representedObject = a
-  it.isEnabled = enabled
-  icon(it, symbol)
-  if let on { it.state = on ? .on : .off }
   return it
 }
 
-// A dialog in front of everything, with oof's icon rather than a blank one,
-// since the widget has no app icon of its own.
+// A dialog in front of everything. It shows oof's app icon.
 func dialog(_ title: String) -> NSAlert {
   NSApp.activate(ignoringOtherApps: true)
   let a = NSAlert()
   a.messageText = title
-  a.icon = NSImage(systemSymbolName: "arrow.triangle.2.circlepath.circle.fill", accessibilityDescription: "oof")?
-    .withSymbolConfiguration(.init(pointSize: 48, weight: .regular))
   return a
 }
 
-func submenu(_ title: String, symbol: String? = nil, _ items: [NSMenuItem]) -> NSMenuItem {
-  let m = NSMenu()
-  m.autoenablesItems = false
-  items.forEach(m.addItem)
-  let it = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-  icon(it, symbol)
-  it.submenu = m
-  return it
+// oof's app icon at px pixels square, in PNG: a warm near-black squircle with
+// the word oof on it, its first o a usage ring that's nearly spent. It's drawn
+// on the 1024 point icon grid with y pointing down, like the brand sheet.
+// bar_build draws it at each iconset size by running the widget with --icon.
+func iconPNG(_ px: Int) -> Data? {
+  guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8,
+                                   samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                   colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+        let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+  NSGraphicsContext.saveGraphicsState()
+  NSGraphicsContext.current = ctx
+  let cg = ctx.cgContext
+  let scale = CGFloat(px) / 1024
+  cg.scaleBy(x: scale, y: scale)
+  cg.translateBy(x: 0, y: 1024)
+  cg.scaleBy(x: 1, y: -1)
+  func gradient(_ colors: [NSColor]) -> CGGradient? {
+    CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: colors.map(\.cgColor) as CFArray, locations: nil)
+  }
+
+  // Apple's icon grid: an 824pt squircle on a 1024pt canvas, with a soft shadow
+  let box = CGRect(x: 100, y: 100, width: 824, height: 824)
+  let tile = CGPath(roundedRect: box, cornerWidth: 185, cornerHeight: 185, transform: nil)
+  cg.saveGState()
+  cg.setShadow(offset: CGSize(width: 0, height: -10 * scale), blur: 24 * scale, color: NSColor.black.withAlphaComponent(0.35).cgColor)
+  cg.addPath(tile)
+  cg.setFillColor(rgb(0x100D0C).cgColor)
+  cg.fillPath()
+  cg.restoreGState()
+  cg.saveGState()
+  cg.addPath(tile)
+  cg.clip()
+  if let g = gradient([rgb(0x2F2522), rgb(0x100D0C)]) {
+    cg.drawLinearGradient(g, start: CGPoint(x: 512, y: 100), end: CGPoint(x: 512, y: 924), options: [])
+  }
+  if let g = gradient([NSColor.white.withAlphaComponent(0.09), NSColor.white.withAlphaComponent(0)]) {
+    cg.drawLinearGradient(g, start: CGPoint(x: 512, y: 100), end: CGPoint(x: 512, y: 471), options: [])
+  }
+  cg.restoreGState()
+  cg.addPath(CGPath(roundedRect: box.insetBy(dx: 2, dy: 2), cornerWidth: 183, cornerHeight: 183, transform: nil))
+  cg.setStrokeColor(NSColor.white.withAlphaComponent(0.1).cgColor)
+  cg.setLineWidth(4)
+  cg.strokePath()
+
+  // the wordmark, on its own 300 by 136 grid
+  cg.translateBy(x: 203, y: 366)
+  cg.scaleBy(x: 2.1, y: 2.1)
+  cg.setLineWidth(22)
+  cg.setLineCap(.round)
+  cg.setLineJoin(.round)
+  cg.addEllipse(in: CGRect(x: 12, y: 40, width: 76, height: 76))
+  cg.setStrokeColor(NSColor.white.withAlphaComponent(0.1).cgColor)
+  cg.strokePath()
+  let arc = CGMutablePath()
+  arc.addArc(center: CGPoint(x: 50, y: 78), radius: 38, startAngle: -.pi / 2, endAngle: -.pi / 2 + 2 * .pi * 0.86, clockwise: false)
+  cg.saveGState()
+  cg.addPath(arc.copy(strokingWithWidth: 22, lineCap: .round, lineJoin: .round, miterLimit: 10))
+  cg.clip()
+  if let g = gradient([rgb(0xF9CBA8), rgb(0xCC5733)]) {
+    cg.drawLinearGradient(g, start: CGPoint(x: 12, y: 40), end: CGPoint(x: 88, y: 116), options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+  }
+  cg.restoreGState()
+  cg.setStrokeColor(rgb(0xF6EEE8).cgColor)
+  cg.addEllipse(in: CGRect(x: 120, y: 40, width: 76, height: 76))
+  cg.move(to: CGPoint(x: 246, y: 116))
+  cg.addLine(to: CGPoint(x: 246, y: 38))
+  cg.addArc(center: CGPoint(x: 270, y: 38), radius: 24, startAngle: .pi, endAngle: 1.5 * .pi, clockwise: false)
+  cg.addLine(to: CGPoint(x: 282, y: 14))
+  cg.move(to: CGPoint(x: 224, y: 44))
+  cg.addLine(to: CGPoint(x: 272, y: 44))
+  cg.strokePath()
+  NSGraphicsContext.restoreGraphicsState()
+  return rep.representation(using: .png, properties: [:])
 }
 
-final class Widget: NSObject, NSMenuDelegate {
+final class Widget: NSObject, NSMenuDelegate, UNUserNotificationCenterDelegate {
   let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
   let menu = NSMenu()
   let model = Model()
+  let nav = Nav()
+  let acts = Acts()
   let hero = NSMenuItem()
   let rows = NSMenuItem()
+  let controls = NSMenuItem()
   let heroView: NSHostingView<HeroView>
   let rowsView: NSHostingView<RowsView>
+  let controlsView: NSHostingView<ControlsView>
   let popover = NSPopover()
+  var window: NSWindow?
+  var tabs: PaneTabs?
+  var categories: [String: UNNotificationCategory] = [:]
+  var posted: [String: String] = [:]
   var last: Update { model.u }
   var open = false
   var stale = false
@@ -2502,29 +3435,111 @@ final class Widget: NSObject, NSMenuDelegate {
   var ticker: Timer?
 
   override init() {
-    heroView = NSHostingView(rootView: HeroView(model: model, setCap: { _ in }, resetCap: { _ in }, clearCap: { _ in }))
+    heroView = NSHostingView(rootView: HeroView(model: model, acts: acts))
     rowsView = NSHostingView(rootView: RowsView(model: model, pick: { _ in }))
+    controlsView = NSHostingView(rootView: ControlsView(model: model, acts: acts))
     super.init()
-    heroView.rootView = HeroView(
-      model: model,
-      setCap: { [weak self] a in self?.dismissAnd { self?.setCap(a) } },
-      resetCap: { [weak self] a in self?.dismissAnd { self?.resetCap(a) } },
-      clearCap: { [weak self] a in self?.dismissAnd { self?.clearCap(a) } }
-    )
     rowsView.rootView = RowsView(model: model) { [weak self] key in self?.pick(key) }
+    acts.pick = { [weak self] key in self?.pick(key) }
+    acts.set = { [weak self] key, value, local in self?.change(key, value, local) }
+    acts.rename = { [weak self] a, name in
+      let n = name.trimmingCharacters(in: .whitespaces)
+      // an empty name clears it, as - does in oof name
+      self?.run(["name", a.key, n.isEmpty ? "-" : n])
+    }
+    acts.cap = { [weak self] a, raw in
+      let r = raw.trimmingCharacters(in: .whitespaces)
+      self?.run(["cap", a.key, r.isEmpty ? "-" : r])
+    }
+    acts.editCap = { [weak self] a in self?.openSettings(.accounts, account: a.key) }
+    acts.resetCap = { [weak self] a in self?.dismissAnd { self?.resetCap(a) } }
+    acts.remove = { [weak self] a in self?.remove(a) }
+    acts.signIn = { [weak self] in self?.dismissAnd { self?.addAccount() } }
+    acts.openLog = { [weak self] in self?.openLog() }
+    acts.help = { if let u = URL(string: gist) { NSWorkspace.shared.open(u) } }
     hero.view = heroView
     rows.view = rowsView
+    controls.view = controlsView
     item.autosaveName = "oof"
     item.menu = menu
     menu.delegate = self
     menu.autoenablesItems = false
     popover.behavior = .applicationDefined
-    item.button?.font = .monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular)
     item.button?.imagePosition = .imageLeading
     show(model.u)
-    ticker = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-      self?.refreshClock()
+    // .common, so the countdowns keep moving while the menu is open
+    let t = Timer(timeInterval: 30, repeats: true) { [weak self] _ in self?.refreshClock() }
+    RunLoop.main.add(t, forMode: .common)
+    ticker = t
+    UNUserNotificationCenter.current().delegate = self
+  }
+
+  // Posts oof's notice. macOS asks once whether oof may notify. Each kind
+  // replaces the last of its kind rather than piling up, none breaks through
+  // Focus (a passive one would show no banner at all), and the button is the
+  // one thing worth doing from there: undo, switch, or sign in again.
+  func notify(_ n: Notice) {
+    let center = UNUserNotificationCenter.current()
+    let c = UNMutableNotificationContent()
+    c.title = n.title
+    c.subtitle = n.subtitle
+    c.body = n.body
+    c.threadIdentifier = n.kind
+    c.interruptionLevel = .active
+    if n.sound ?? (n.kind == "low") { c.sound = .default }
+    var id = "oof.\(n.kind)"
+    if !n.to.isEmpty {
+      c.userInfo = ["to": n.to]
+      let action: UNNotificationAction
+      switch n.kind {
+      case "switch":
+        action = UNNotificationAction(identifier: "undo", title: "Undo", options: [],
+                                      icon: UNNotificationActionIcon(systemImageName: "arrow.uturn.backward"))
+        c.categoryIdentifier = "undo"
+      case "signin":
+        action = UNNotificationAction(identifier: "signin", title: "Sign In…", options: [.foreground],
+                                      icon: UNNotificationActionIcon(systemImageName: "person.crop.circle.badge.checkmark"))
+        c.categoryIdentifier = "signin"
+        id += ".\(n.to)"
+      default:
+        action = UNNotificationAction(identifier: "switch", title: "Switch to \(n.toName)", options: [],
+                                      icon: UNNotificationActionIcon(systemImageName: "arrow.triangle.2.circlepath"))
+        c.categoryIdentifier = "offer.\(n.to)"
+      }
+      categories[c.categoryIdentifier] = UNNotificationCategory(identifier: c.categoryIdentifier, actions: [action], intentIdentifiers: [])
+      center.setNotificationCategories(Set(categories.values))
     }
+    // Re-using an id would update the old one quietly, with no banner, so
+    // each gets its own and the one it replaces is taken away.
+    if let old = posted[id] { center.removeDeliveredNotifications(withIdentifiers: [old]) }
+    let unique = "\(id).\(n.id)"
+    posted[id] = unique
+    center.requestAuthorization(options: [.alert, .sound]) { ok, _ in
+      guard ok else { return }
+      center.add(UNNotificationRequest(identifier: unique, content: c, trigger: nil))
+    }
+  }
+
+  // Banners show even while oof's menu is open.
+  func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                              withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+    done([.banner, .sound])
+  }
+
+  // The button does its one thing, and clicking the notification opens the menu.
+  func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                              withCompletionHandler done: @escaping () -> Void) {
+    let to = response.notification.request.content.userInfo["to"] as? String ?? ""
+    let action = response.actionIdentifier
+    DispatchQueue.main.async {
+      switch action {
+      case "switch", "undo": if !to.isEmpty { self.pick(to) }
+      case "signin": self.addAccount()
+      case UNNotificationDefaultActionIdentifier: self.item.button?.performClick(nil)
+      default: break
+      }
+    }
+    done()
   }
 
   func dismissAnd(_ work: @escaping () -> Void) {
@@ -2539,10 +3554,12 @@ final class Widget: NSObject, NSMenuDelegate {
   }
 
   func renderBadge(_ u: Update, now: Date) {
-    let awake = u.settings?.awake ?? false
+    let s = u.settings
+    let awake = s?.awake ?? false
     if let on = u.accounts.first(where: { $0.active }) {
       item.button?.title = ""
-      item.button?.image = badge(on, name: names(u.accounts)[on.key] ?? on.name, awake: awake, now: now)
+      item.button?.image = badgeImage(on, name: names(u.accounts)[on.key] ?? on.name, style: s?.menubar ?? "full",
+                                 color: s?.color ?? "low", awake: awake, now: now)
       item.button?.toolTip = badgeTooltip(on, now: now)
     } else {
       item.button?.title = "oof"
@@ -2554,9 +3571,11 @@ final class Widget: NSObject, NSMenuDelegate {
   func show(_ u: Update) {
     let now = Date()
     model.now = now
+    let count = model.u.accounts.count
     model.u = u
     renderBadge(u, now: now)
     fit()
+    if u.accounts.count != count { tabs?.refit() }
     // SwiftUI lays the new content out on the next pass
     DispatchQueue.main.async { self.fit() }
     // rebuilding the rest would close a submenu you're in, so that waits
@@ -2564,14 +3583,22 @@ final class Widget: NSObject, NSMenuDelegate {
     offer(u.alert)
   }
 
-  // Both views as wide as the wider one, so their edges line up.
-  func fit() {
-    let w = max(336, heroView.fittingSize.width, rowsView.fittingSize.width)
-    heroView.frame.size = NSSize(width: w, height: heroView.fittingSize.height)
-    rowsView.frame.size = NSSize(width: w, height: rowsView.fittingSize.height)
+  // Changes a setting with oof set, showing it at once rather than after
+  // oof's next line.
+  func change(_ key: String, _ value: String, _ local: (inout Settings) -> Void) {
+    if model.u.settings != nil { local(&model.u.settings!) }
+    renderBadge(model.u, now: model.now)
+    fit()
+    run(["set", key, value])
   }
 
-  // The accounts, then the same commands the CLI has.
+  func fit() {
+    for v in [heroView, rowsView, controlsView] as [NSView] {
+      v.frame.size = NSSize(width: menuWidth, height: v.fittingSize.height)
+    }
+  }
+
+  // The accounts and the two switches, then what the CLI does elsewhere.
   func build() {
     let u = last
     menu.removeAllItems()
@@ -2580,76 +3607,16 @@ final class Widget: NSObject, NSMenuDelegate {
       menu.addItem(.separator())
       menu.addItem(rows)
     }
-    menu.addItem(.separator())
     guard oof > 0 else { return }
-    if let s = u.settings {
-      menu.addItem(entry("Switch Automatically", symbol: "arrow.triangle.2.circlepath", on: s.auto) { [weak self] in
-        self?.run(["auto", s.auto ? "off" : "on"])
-      })
-      menu.addItem(entry("Keep Display Awake", symbol: "cup.and.heat.waves.fill", on: s.awake) { [weak self] in
-        self?.run(["awake", s.awake ? "off" : "on"])
-      })
+    if u.settings != nil {
+      menu.addItem(.separator())
+      menu.addItem(controls)
     }
-    menu.addItem(entry("Add Account…", symbol: "person.badge.plus") { [weak self] in self?.addAccount() })
-    if !u.accounts.isEmpty {
-      menu.addItem(submenu("Manage Accounts", symbol: "person.2", u.accounts.map { a in
-        var items: [NSMenuItem] = [
-          entry("Rename…", symbol: "pencil") { [weak self] in self?.rename(a) },
-        ]
-        if a.api {
-          items.append(.separator())
-          items.append(entry(a.cap != nil ? "Change Spend Cap…" : "Set Spend Cap…", symbol: "dollarsign.circle") { [weak self] in
-            self?.setCap(a)
-          })
-          if a.cap != nil || a.spent != nil {
-            items.append(entry("Reset Spend Meter", symbol: "arrow.counterclockwise") { [weak self] in
-              self?.resetCap(a)
-            })
-          }
-          if a.cap != nil {
-            items.append(entry("Clear Spend Cap", symbol: "xmark.circle") { [weak self] in
-              self?.clearCap(a)
-            })
-          }
-        }
-        items.append(.separator())
-        // oof rm won't forget the active login, since claude's hooks would save it again
-        items.append(entry("Remove…", symbol: "trash", enabled: !a.active) { [weak self] in self?.remove(a) })
-        return submenu(a.name, symbol: "person.crop.circle", items)
-      }))
-    }
-    if let s = u.settings { menu.addItem(submenu("Settings", symbol: "gearshape", settings(s))) }
     menu.addItem(.separator())
-    menu.addItem(entry("Quit oof", symbol: "power", key: "q") { [weak self] in self?.run(["stop"]) })
-  }
-
-  func settings(_ s: Settings) -> [NSMenuItem] {
-    let at = Set([90, 95, 99, s.at]).sorted().map { p in
-      entry("\(p)%", on: p == s.at) { [weak self] in self?.run(["set", "at", "\(p)"]) }
-    }
-    let mine = s.claudeModel.isEmpty ? "Claude's Default" : "\(s.claudeModel.capitalized) (Claude's Default)"
-    var models = [entry(mine, on: s.model.isEmpty) { [weak self] in self?.run(["set", "model", "default"]) }]
-    var names = s.models.filter { $0.lowercased() != s.claudeModel.lowercased() }
-    if !["", "all"].contains(s.model) && !names.contains(where: { $0.lowercased() == s.model }) {
-      names.append(s.model.capitalized)
-    }
-    for m in names {
-      models.append(entry(m, on: s.model == m.lowercased()) { [weak self] in self?.run(["set", "model", m.lowercased()]) })
-    }
-    models.append(entry("Every Model", on: s.model == "all") { [weak self] in self?.run(["set", "model", "all"]) })
-    return [
-      submenu("Switch At", symbol: "gauge.with.dots.needle.67percent", at),
-      submenu("Count Limits For", symbol: "cpu", models),
-      .separator(),
-      entry("Notifications", symbol: "bell", on: s.notify) { [weak self] in self?.run(["set", "notify", s.notify ? "off" : "on"]) },
-      entry("Start at Login", symbol: "arrow.right.circle", on: s.login) { [weak self] in self?.run(["set", "login", s.login ? "off" : "on"]) },
-      .separator(),
-      entry("Show Log", symbol: "doc.text") {
-        NSWorkspace.shared.open([URL(fileURLWithPath: s.log)],
-                                withApplicationAt: URL(fileURLWithPath: "/System/Applications/Utilities/Console.app"),
-                                configuration: NSWorkspace.OpenConfiguration())
-      },
-    ]
+    menu.addItem(entry("Add Account…", key: "n") { [weak self] in self?.addAccount() })
+    menu.addItem(entry("Settings…", key: ",") { [weak self] in self?.openSettings() })
+    menu.addItem(.separator())
+    menu.addItem(entry("Quit oof", key: "q") { [weak self] in self?.run(["stop"]) })
   }
 
   // Opening the menu has oof auto look again, at most every 15 seconds, so
@@ -2679,6 +3646,59 @@ final class Widget: NSObject, NSMenuDelegate {
     for i in u.accounts.indices { u.accounts[i].active = u.accounts[i].key == key }
     show(u)
     run(["switch", key])
+  }
+
+  // The Settings window, made on first use and kept.
+  // The Settings window, made on first use and kept: a pane for each Page,
+  // switched from a toolbar like Safari's and Mail's settings, titled after
+  // the pane showing. Minimise and zoom are dimmed, as Apple's are, since it
+  // opens with Command-comma and always fits its pane.
+  func openSettings(_ page: Page? = nil, account: String? = nil) {
+    menu.cancelTracking()
+    if let account {
+      nav.account = account
+      let a = model.u.accounts.first { $0.key == account }
+      nav.name = a.map { $0.name.contains("@") ? "" : $0.name } ?? ""
+      nav.cap = a?.capInput ?? ""
+    }
+    let fresh = window == nil
+    if fresh {
+      let t = PaneTabs()
+      t.tabStyle = .toolbar
+      t.accounts = { [weak self] in self?.model.u.accounts.count ?? 0 }
+      for p in Page.allCases {
+        let vc = NSHostingController(rootView: SettingsView(page: p, model: model, nav: nav, acts: acts))
+        // the tabs size the window, not SwiftUI
+        vc.sizingOptions = []
+        vc.title = p.title
+        let it = NSTabViewItem(viewController: vc)
+        it.identifier = p.rawValue
+        it.label = p.title
+        it.image = NSImage(systemSymbolName: p.symbol, accessibilityDescription: nil)
+        t.addTabViewItem(it)
+      }
+      let w = NSWindow(contentViewController: t)
+      w.styleMask = [.titled, .closable]
+      w.toolbarStyle = .preference
+      w.isReleasedWhenClosed = false
+      window = w
+      tabs = t
+    }
+    // the pane asked for, else the one last used
+    let last = Page(rawValue: UserDefaults.standard.string(forKey: "settingsPane") ?? "") ?? .general
+    tabs?.show(page ?? last)
+    if fresh { window?.center() }
+    DispatchQueue.main.async {
+      NSApp.activate(ignoringOtherApps: true)
+      self.window?.makeKeyAndOrderFront(nil)
+    }
+  }
+
+  func openLog() {
+    guard let log = last.settings?.log else { return }
+    NSWorkspace.shared.open([URL(fileURLWithPath: log)],
+                            withApplicationAt: URL(fileURLWithPath: "/System/Applications/Utilities/Console.app"),
+                            configuration: NSWorkspace.OpenConfiguration())
   }
 
   // Runs oof with these arguments and then has oof auto look again. If it
@@ -2725,61 +3745,25 @@ final class Widget: NSObject, NSMenuDelegate {
     }
   }
 
-  func rename(_ a: Account) {
-    let alert = dialog("Short name for \(a.name)")
-    let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-    field.placeholderString = "work"
-    if !a.name.contains("@") { field.stringValue = a.name }
-    alert.accessoryView = field
-    alert.addButton(withTitle: "Rename")
-    alert.addButton(withTitle: "Cancel")
-    alert.window.initialFirstResponder = field
-    guard alert.runModal() == .alertFirstButtonReturn else { return }
-    let name = field.stringValue.trimmingCharacters(in: .whitespaces)
-    // an empty name clears it, as - does in oof name
-    run(["name", a.key, name.isEmpty ? "-" : name])
-  }
-
-  func setCap(_ a: Account) {
-    let alert = dialog("Spend cap for \(a.name)")
-    alert.informativeText = "Maximum estimated Claude Code spend in USD for this Console org (leave empty or use - to clear)."
-    let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-    field.placeholderString = "250"
-    if let cur = a.capInput { field.stringValue = cur }
-    alert.accessoryView = field
-    alert.addButton(withTitle: "Save Cap")
-    alert.addButton(withTitle: "Cancel")
-    alert.window.initialFirstResponder = field
-    guard alert.runModal() == .alertFirstButtonReturn else { return }
-    let raw = field.stringValue.trimmingCharacters(in: .whitespaces)
-    run(["cap", a.key, raw.isEmpty ? "-" : raw])
-  }
-
   func resetCap(_ a: Account) {
-    let alert = dialog("Reset spend meter for \(a.name)?")
-    alert.informativeText = "Zeroes the estimated spend counter and starts counting Claude Code sessions from now."
+    let alert = dialog("Reset the spend meter for \(a.name)?")
+    alert.informativeText = "Zeroes the estimated spend and counts Claude Code sessions from now."
     alert.addButton(withTitle: "Reset Meter")
     alert.addButton(withTitle: "Cancel")
     guard alert.runModal() == .alertFirstButtonReturn else { return }
     run(["cap", a.key, "reset"])
   }
 
-  func clearCap(_ a: Account) {
-    let alert = dialog("Clear spend cap for \(a.name)?")
-    alert.informativeText = "Removes the dollar cap while keeping the spend estimate. Console accounts stay last in line."
-    alert.addButton(withTitle: "Clear Cap")
-    alert.addButton(withTitle: "Cancel")
-    guard alert.runModal() == .alertFirstButtonReturn else { return }
-    run(["cap", a.key, "-"])
-  }
-
   func remove(_ a: Account) {
+    // oof rm won't forget the active login, since claude's hooks would save it again
+    guard !a.active else { return }
     let alert = dialog("Remove \(a.name)?")
     alert.informativeText = "oof forgets this account and deletes its saved login from the Keychain."
     alert.alertStyle = .warning
     alert.addButton(withTitle: "Remove").hasDestructiveAction = true
     alert.addButton(withTitle: "Cancel")
     guard alert.runModal() == .alertFirstButtonReturn else { return }
+    if nav.account == a.key { nav.account = nil }
     run(["rm", a.key, "-y"])
   }
 
@@ -2797,7 +3781,7 @@ final class Widget: NSObject, NSMenuDelegate {
       return
     }
     offered = o.id
-    let view = NSHostingController(rootView: OfferView(o: o, take: { [weak self] in
+    let view = NSHostingController(rootView: OfferView(o: o, model: model, take: { [weak self] in
       self?.popover.performClose(nil)
       self?.pick(o.to)
     }, dismiss: { [weak self] in
@@ -2809,12 +3793,26 @@ final class Widget: NSObject, NSMenuDelegate {
   }
 }
 
+if args.count > 2 && args[1] == "--icon" {
+  for pt in [16, 32, 128, 256, 512] {
+    for scale in [1, 2] {
+      let file = "\(args[2])/icon_\(pt)x\(pt)\(scale == 2 ? "@2x" : "").png"
+      guard let png = iconPNG(pt * scale), (try? png.write(to: URL(fileURLWithPath: file))) != nil else { exit(1) }
+    }
+  }
+  exit(0)
+}
+
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let widget = Widget()
 
 DispatchQueue.global().async {
   while let line = readLine() {
+    if let n = try? JSONDecoder().decode(NoticeLine.self, from: Data(line.utf8)) {
+      DispatchQueue.main.async { widget.notify(n.notice) }
+      continue
+    }
     guard let u = try? JSONDecoder().decode(Update.self, from: Data(line.utf8)) else { continue }
     DispatchQueue.main.async { widget.show(u) }
   }
@@ -2830,16 +3828,36 @@ app.run()
 SWIFT
 }
 
-# Builds the widget unless the one in $STORE/bar is up to date.
+# Builds the widget unless the one in $STORE/bar is up to date. It's an app
+# with its own icon, which it draws itself, and an ad-hoc signature, so macOS
+# shows its notifications as oof's.
 bar_build() {
-  local dir=$STORE/bar tmp rc
-  [[ -x $dir/oof && -f $dir/oof.swift && "$(<$dir/oof.swift)" == "$(bar_source)" ]] && return 0
+  local dir=$STORE/bar tmp app rc
+  [[ -x $BAR/Contents/MacOS/oof && -f $dir/oof.swift && "$(<$dir/oof.swift)" == "$(bar_source)" ]] && return 0
   tmp=$(mktemp -d) || return 1
+  app=$tmp/oof.app
   bar_source > "$tmp/oof.swift"
-  mkdir -p "$dir"
-  swiftc -O -o "$tmp/oof" "$tmp/oof.swift" > "$dir/build.log" 2>&1 \
-    && mv "$tmp/oof" "$dir/oof" && mv "$tmp/oof.swift" "$dir/oof.swift"
+  mkdir -p "$dir" "$app/Contents/MacOS" "$app/Contents/Resources" "$tmp/oof.iconset"
+  print -r -- "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\"><dict>
+  <key>CFBundleIdentifier</key><string>$LABEL</string>
+  <key>CFBundleName</key><string>oof</string>
+  <key>CFBundleExecutable</key><string>oof</string>
+  <key>CFBundleIconFile</key><string>oof</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>LSUIElement</key><true/>
+</dict></plist>" > "$app/Contents/Info.plist"
+  swiftc -O -o "$app/Contents/MacOS/oof" "$tmp/oof.swift" > "$dir/build.log" 2>&1 \
+    && "$app/Contents/MacOS/oof" --icon "$tmp/oof.iconset" >> "$dir/build.log" 2>&1 \
+    && iconutil -c icns -o "$app/Contents/Resources/oof.icns" "$tmp/oof.iconset" >> "$dir/build.log" 2>&1 \
+    && codesign -s - -f "$app" >> "$dir/build.log" 2>&1 \
+    && rm -rf "$BAR" "$dir/oof" && mv "$app" "$BAR" && mv "$tmp/oof.swift" "$dir/oof.swift"
   rc=$?
+  # macOS caches an app's icon by its bundle id, so say this one changed
+  (( rc )) || /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+    -f "$BAR" >/dev/null 2>&1
   rm -rf "$tmp"
   return rc
 }
@@ -2855,7 +3873,7 @@ bar_start() {
   fi
   exec {barfd}> >(
     trap - INT TERM
-    if bar_build; then "$STORE/bar/oof" $$ "${ZSH_ARGZERO:A}" >/dev/null 2>&1
+    if bar_build; then "$BAR/Contents/MacOS/oof" $$ "${ZSH_ARGZERO:A}" >/dev/null 2>&1
     else alog warn "$Y" "couldn't build the menu bar widget. swiftc's output is in ${STORE/#$HOME/~}/bar/build.log"; fi
     cat >/dev/null
   )
@@ -2870,21 +3888,29 @@ bar_start() {
 #             session left on the active account and of its tightest limit
 #             on the others, null if unknown), tone, note (stale, full or
 #             why it can't be read), noteTone, rate ("+0.4%/min") and eta
-#             ("3h10m" to the switch point), both only on the active account,
-#             limits: [{label, left, tone, note (reset time), main (its
-#             tightest)}]}]
+#             ("3h10m" to the switch point), with perMin and etaSec the same
+#             as numbers, all only on the active account, resetAt and
+#             resetWindow for its running window, freeAt when a full one
+#             frees up, signin when its saved login is gone, cap, capInput,
+#             spent and capFrom for a Console account, limits: [{label,
+#             left, tone, note (reset time), main (its tightest), resetAt}]}]
+#   order     every account's key, best first, as auto ranks them
 #   settings  {auto, at, model, notify, login, awake, log, claudeModel,
-#             models (ones with limits of their own)}
+#             models (ones with limits of their own), mine (your own
+#             order's keys, empty for oof's), menubar, color, notifySwitch,
+#             notifyLow, notifySignin, notifySound}
 #   alert     auto_low's offer while it stands: {id, text, to, toName}, or null
 #
 # Tones are tone's g, y and r, or empty for a limit that doesn't count.
 auto_bar() {
   (( barfd )) || return 0
   local i line lbl pct sev rst note grp scope applies left t nt rate soon model=$(model_name) cfg
-  local is_stale rstat rwin cap_str cap_in spent_str cap_from lim used_micro
-  local -a rows models
+  local is_stale rstat rwin cap_str cap_in spent_str cap_from lim used_micro per_min eta_s free_at signed
+  local -a rows models okeys
+  (( $# )) || for i in $order; do okeys+=( $rk[i] ); done
   (( $# )) || for (( i = 1; i <= $#rk; i++ )); do
     left="" t="" note="" nt="" rate="" soon="" is_stale=0 rstat="" rwin="" cap_str="" cap_in="" spent_str="" cap_from=""
+    per_min="" eta_s="" free_at="" signed=0
     if (( us[i] != 2 )); then
       left=$(( tp[i] < 100 ? 100 - tp[i] : 0 ))
       tone $tp[i]; t=$REPLY
@@ -2896,9 +3922,11 @@ auto_bar() {
       tone $sp[i]; t=$REPLY
     fi
     if (( i == c )) && [[ $rk[i] == $lastcur ]]; then
-      (( rs > 0 )) && printf -v rate '+%.1f%%/min' $rs
-      (( eta > 0 )) && soon=$(dur $eta)
+      (( rs > 0 )) && printf -v rate '+%.1f%%/min' $rs && printf -v per_min '%.2f' $rs
+      (( eta > 0 )) && soon=$(dur $eta) && printf -v eta_s '%.0f' $eta
     fi
+    (( us[i] == 3 && uf[i] > EPOCHSECONDS )) && free_at=$uf[i]
+    (( us[i] == 2 )) && needs_signin "$uw[i]" && signed=1
     if [[ -n $ferr[i] ]]; then
       is_stale=1
       note="stale $(dur $(( EPOCHSECONDS - ${saved_at[$rk[i]]:-$EPOCHSECONDS} )))" nt=y
@@ -2934,7 +3962,7 @@ auto_bar() {
         spent_str=$(micro_dollars "$used_micro")
       fi
     fi
-    rows+=( "A"$'\x1f'"${rn[i]:-$re[i]}"$'\x1f'"$rk[i]"$'\x1f'"$left"$'\x1f'"$t"$'\x1f'"$note"$'\x1f'"$nt"$'\x1f'"$rate"$'\x1f'"$soon"$'\x1f'"$re[i]"$'\x1f'"$rp[i]"$'\x1f'"$rb[i]"$'\x1f'"$is_stale"$'\x1f'"$rstat"$'\x1f'"$rwin"$'\x1f'"$cap_str"$'\x1f'"$cap_in"$'\x1f'"$spent_str"$'\x1f'"$cap_from" )
+    rows+=( "A"$'\x1f'"${rn[i]:-$re[i]}"$'\x1f'"$rk[i]"$'\x1f'"$left"$'\x1f'"$t"$'\x1f'"$note"$'\x1f'"$nt"$'\x1f'"$rate"$'\x1f'"$soon"$'\x1f'"$re[i]"$'\x1f'"$rp[i]"$'\x1f'"$rb[i]"$'\x1f'"$is_stale"$'\x1f'"$rstat"$'\x1f'"$rwin"$'\x1f'"$cap_str"$'\x1f'"$cap_in"$'\x1f'"$spent_str"$'\x1f'"$cap_from"$'\x1f'"$per_min"$'\x1f'"$eta_s"$'\x1f'"$free_at"$'\x1f'"$signed" )
     for line in ${(f)ur[i]}; do
       IFS=$'\x1f' read -r lbl pct sev rst note grp scope <<< "$line"
       [[ -n $scope ]] && models+=( "$scope" )
@@ -2946,16 +3974,23 @@ auto_bar() {
       fi
       [[ -z $note ]] && (( rst > EPOCHSECONDS )) && note=$(when $rst)
       [[ -z $note && $grp == session ]] && note=idle
-      rows+=( "L"$'\x1f'"$lbl"$'\x1f'"$left"$'\x1f'"$t"$'\x1f'"$note"$'\x1f'"$( [[ $lbl == $tl[i] ]] && print 1)"$'\x1f'"$grp" )
+      rows+=( "L"$'\x1f'"$lbl"$'\x1f'"$left"$'\x1f'"$t"$'\x1f'"$note"$'\x1f'"$( [[ $lbl == $tl[i] ]] && print 1)"$'\x1f'"$grp"$'\x1f'"$rst" )
     done
   done
   cfg=$(jq -nc --argjson auto ${AUTO_ON:-1} --argjson at $AUTO_AT --arg model "$(setting model)" \
     --arg notify "$(setting notify on)" --arg login "$(setting login on)" --arg awake "$(setting awake off)" \
-    --arg log "$AUTO_LOG" --arg claude "$(claude_model)" --arg models "${(pj:\n:)${(@u)models}}" '
+    --arg log "$AUTO_LOG" --arg claude "$(claude_model)" --arg models "${(pj:\n:)${(@u)models}}" \
+    --arg menubar "$(setting menubar full)" --arg color "$(setting color low)" \
+    --arg nsw "$(setting notify-switch on)" --arg nlo "$(setting notify-low on)" \
+    --arg nsi "$(setting notify-signin on)" --arg nso "$(setting notify-sound on)" --arg mine "$(setting order)" '
     {auto: ($auto == 1), at: $at, model: $model, notify: ($notify == "on"), login: ($login == "on"),
      awake: ($awake == "on"), log: $log, claudeModel: $claude,
-     models: ($models | split("\n") | map(select(. != "")))}')
+     models: ($models | split("\n") | map(select(. != ""))),
+     mine: ($mine | split(",") | map(select(. != ""))),
+     menubar: $menubar, color: $color, notifySwitch: ($nsw == "on"), notifyLow: ($nlo == "on"),
+     notifySignin: ($nsi == "on"), notifySound: ($nso == "on")}')
   print -ru $barfd -- "$(print -rl -- $rows | jq -Rsc --arg cur "$lastcur" --arg note "${1-}" --argjson cfg "$cfg" \
+    --arg order "${(pj:\n:)okeys}" \
     --arg lid "$lowid" --arg ltext "$lowtext" --arg lto "$lowto" --arg ltoname "$( [[ -n $lowto ]] && name_of "$lowto")" '
     def num: tonumber? // null;
     def opt: if (. // "") == "" then null else . end;
@@ -2966,11 +4001,13 @@ auto_bar() {
               note: $r[5], noteTone: $r[6], stale: ($r[12] == "1"), rate: $r[7], eta: $r[8],
               resetAt: ($r[13] | num), resetWindow: ($r[14] | num),
               cap: ($r[15] | opt), capInput: ($r[16] | opt), spent: ($r[17] | opt), capFrom: ($r[18] | num),
+              perMin: ($r[19] | num), etaSec: ($r[20] | num), freeAt: ($r[21] | num), signin: ($r[22] == "1"),
               limits: []}]
       else
-        .[length - 1].limits += [{label: $r[1], group: ($r[6] // ""), left: ($r[2] | num), tone: $r[3], note: $r[4], main: ($r[5] == "1")}]
+        .[length - 1].limits += [{label: $r[1], group: ($r[6] // ""), left: ($r[2] | num), tone: $r[3], note: $r[4],
+                                  main: ($r[5] == "1"), resetAt: ($r[7] | num)}]
       end)
-    | {note: $note, accounts: ., settings: $cfg,
+    | {note: $note, accounts: ., settings: $cfg, order: ($order | split("\n") | map(select(. != ""))),
        alert: (if $lid == "" then null else {id: $lid, text: $ltext, to: $lto, toName: $ltoname} end)}')"
 }
 
@@ -3106,7 +4143,7 @@ cmd_switch() {
 cmd_auto() {
   local dry=0 once=0 serve=0 at_flag="" lockfd barfd=0 napper=0 again=0 awakepid=0 slot_seen="" noprofile=0 switched=0 lastcur="" chosen="" lasthold="" nap
   local AUTO_ON="" lowfor="" lowid="" lowtext="" lowto=""
-  local -A good hist fetched saved_json saved_at pus psr perr wend asked backoff tries
+  local -A good hist fetched saved_json saved_at pus psr perr wend asked backoff tries signin
   case ${1-} in
     on|off)
       setting_set auto $1
@@ -3230,22 +4267,35 @@ cmd_stop() {
 # Changes a setting, or lists them all. A running oof auto picks the change
 # up straight away.
 cmd_set() {
-  local k=${1-} v=${2-} m
+  local k=${1-} v=${2-} m n
+  local -a list picked
   case $k in
     '')
       colors_for 1
       m=$(claude_model)
+      for n in ${(s:,:)$(setting order)}; do picked+=( "$(name_of "$n")" ); done
+      list=( auto "$(setting auto on)" at "$(setting at 99)%" order "${${(j:, :)picked}:-auto}"
+             model "$(setting model "${m:+$m, }claude's default")"
+             notify "$(setting notify on)" notify-switch "$(setting notify-switch on)"
+             notify-low "$(setting notify-low on)" notify-signin "$(setting notify-signin on)"
+             notify-sound "$(setting notify-sound on)" login "$(setting login on)" awake "$(setting awake off)"
+             menubar "$(setting menubar full)" color "$(setting color low)" )
       print
-      print -r -- "    ${A}auto${R}     $(setting auto on)"
-      print -r -- "    ${A}at${R}       $(setting at 99)%"
-      print -r -- "    ${A}model${R}    $(setting model "${m:+$m, }claude's default")"
-      print -r -- "    ${A}notify${R}   $(setting notify on)"
-      print -r -- "    ${A}login${R}    $(setting login on)"
-      print -r -- "    ${A}awake${R}    $(setting awake off)"
+      for k v in "${list[@]}"; do print -r -- "    ${A}${(r:15:)k}${R}$v"; done
       print
       return 0 ;;
     -h|--help) cmd_help set; return 0 ;;
-    auto|notify|login|awake) [[ $v == (on|off) ]] || die "${B}$k${R} takes on or off" ;;
+    auto|notify|notify-switch|notify-low|notify-signin|notify-sound|login|awake)
+      [[ $v == (on|off) ]] || die "${B}$k${R} takes on or off" ;;
+    menubar) [[ $v == (rings|name|full|numbers) ]] || die "${B}menubar${R} takes rings, name, full or numbers" ;;
+    order)
+      # names or keys, comma separated, best first. auto goes back to oof's own
+      if [[ $v == (auto|default|) ]]; then v=""
+      else
+        for n in ${(s:,:)v}; do picked+=( "$(resolve "${n// /}")" ) || exit 1; done
+        v=${(j:,:)${(@u)picked}}
+      fi ;;
+    color) [[ $v == (low|always) ]] || die "${B}color${R} takes low or always" ;;
     at) [[ $v == <50-99> ]] || die "${B}at${R} takes a percentage from 50 to 99" ;;
     model)
       [[ $v == [[:alnum:]._-]## ]] || die "${B}model${R} takes a model name like opus or fable, all to count every limit, or default"
@@ -3256,6 +4306,12 @@ cmd_set() {
   # keep the login copy of the agent in step
   [[ $k == login ]] && agent_write
   nudge_auto
+  if [[ $k == order ]]; then
+    picked=()
+    for n in ${(s:,:)v}; do picked+=( "$(name_of "$n")" ); done
+    ok "order is now ${${(j:, then :)picked}:-auto, oof's own}"
+    return 0
+  fi
   ok "$k is now ${v:-the default}"
 }
 
@@ -3279,50 +4335,77 @@ cmd_awake() {
   return 0
 }
 
-# Shows the menu bar widget with made-up figures covering every state, for
-# working on its look without asking Anthropic for anything. With "low" the
-# active account has run out and the Switch offer shows too. Its menu runs
-# /usr/bin/true instead of oof, so nothing it does happens.
+# Shows the menu bar widget with made-up figures, for working on its look
+# without asking Anthropic for anything. With no scene the account in use is
+# fine. low has it nearly full with auto switching off, so the Switch offer
+# shows too. console has every plan full and a Console account billing the
+# API, and signin has the saved login of the one in use gone. Each posts the
+# notification that goes with it. The menu runs /usr/bin/true instead of oof,
+# so nothing it does happens.
 cmd_demo() {
+  local scene=${1:-normal} notice
+  [[ $scene == (normal|low|console|signin) ]] || die "${B}oof demo${R} takes low, console or signin, or nothing"
   xcode-select -p >/dev/null 2>&1 || die "the widget needs Xcode's command line tools (xcode-select --install)"
   bar_build || die "couldn't build the widget. swiftc's output is in ${STORE/#$HOME/~}/bar/build.log"
   trap '' USR1
   say "showing made-up figures in the menu bar. Ctrl-C ends it"
   # this shell holds the widget's stdin open, and it ends when the widget does
-  coproc "$STORE/bar/oof" $$ /usr/bin/true
-  jq -nc --arg low "${1-}" --arg log "$AUTO_LOG" --argjson now "$EPOCHSECONDS" '
-        ($low == "low") as $low
-        | {note: "", settings: {auto: false, at: 99, model: "", notify: true, login: true, awake: true,
-                                log: $log, claudeModel: "opus", models: ["Fable"]},
-           alert: (if $low then {id: "demo", text: "you has used 99%. work has the most room.",
-                                 to: "work#demo", toName: "work"} else null end),
-           accounts: [
-             {key: "you#75f7fdbe", name: "you@example.com #75f7fdbe", email: "you@example.com #75f7fdbe",
-              plan: "Max 5x", api: false, active: true, tone: (if $low then "r" else "g" end),
-              left: (if $low then 1 else 51 end), note: "", noteTone: "", stale: false,
-              rate: "+0.6%/min", eta: (if $low then "2m" else "45m" end),
-              resetAt: ($now + 10200), resetWindow: 18000,
-              cap: null, capInput: null, spent: null, capFrom: null,
-              limits: [{label: "Session", group: "session", left: (if $low then 1 else 51 end), tone: (if $low then "r" else "g" end), note: "in 2h 50m", main: $low},
-                       {label: "Weekly", group: "weekly", left: 28, tone: "y", note: "Tue 03:30", main: ($low | not)},
-                       {label: "Weekly Fable", group: "weekly", left: 100, tone: "", note: "Tue 03:30", main: false}]},
-             {key: "work#demo", name: "work", email: "work@example.com", plan: "Max", api: false,
-              active: false, left: 100, tone: "g", note: "", noteTone: "", stale: false, rate: "", eta: "",
-              resetAt: null, resetWindow: null, cap: null, capInput: null, spent: null, capFrom: null,
-              limits: [{label: "Session", group: "session", left: 100, tone: "g", note: "idle", main: true}]},
-             {key: "team#demo", name: "team@example.com", email: "team@example.com", plan: "Pro", api: false,
-              active: false, left: 52, tone: "g", note: "stale 4m", noteTone: "y", stale: true, rate: "", eta: "",
-              resetAt: ($now + 3900), resetWindow: 18000, cap: null, capInput: null, spent: null, capFrom: null,
-              limits: [{label: "Session", group: "session", left: 52, tone: "g", note: "in 1h 5m", main: true}]},
-             {key: "side#demo", name: "side@example.com", email: "side@example.com", plan: "Pro", api: false,
-              active: false, left: 0, tone: "r", note: "frees in 1h 40m", noteTone: "r", stale: false, rate: "", eta: "",
-              resetAt: ($now + 6000), resetWindow: 18000, cap: null, capInput: null, spent: null, capFrom: null,
-              limits: [{label: "Session", group: "session", left: 0, tone: "r", note: "in 1h 40m", main: true}]},
-             {key: "you#8dd9587a", name: "you@example.com #8dd9587a", email: "you@example.com #8dd9587a",
-              plan: "API", api: true, active: false, left: 88, tone: "g", note: "", noteTone: "", stale: false,
-              rate: "", eta: "", resetAt: null, resetWindow: null,
-              cap: "$250.00", capInput: "250", spent: "$30.00", capFrom: ($now - 432000),
-              limits: [{label: "Credits", group: "credits", left: 88, tone: "g", note: "est. $30.00 of $250.00", main: true}]}]}' >&p
+  coproc "$BAR/Contents/MacOS/oof" $$ /usr/bin/true
+  case $scene in
+    low)     notice='{"kind": "low", "title": "work1 is at 97%", "body": "Resets in 24m. work2 has the most room.", "to": "work2#demo", "toName": "work2", "sound": true}' ;;
+    console) notice='{"kind": "api", "title": "Every plan is full", "body": "Using billing until personal frees up in 24m. This bills the API.", "to": "", "toName": "", "sound": true}' ;;
+    signin)  notice='{"kind": "signin", "title": "work1 needs to sign in", "body": "Its saved login stopped working, so oof skips it for now.", "to": "work1#demo", "toName": "work1"}' ;;
+    *)       notice='{"kind": "switch", "title": "Switched to work1", "body": "From work2. Using a 5h window that is already running. Open Claude sessions follow within 30 seconds.", "to": "work2#demo", "toName": "work2"}' ;;
+  esac
+  # one line each, as the widget reads them
+  jq -c --arg id "demo$EPOCHREALTIME" '{notice: ({id: $id, subtitle: ""} + .)}' <<< "$notice" >&p
+  jq -nc --arg scene "$scene" --arg log "$AUTO_LOG" --argjson now "$EPOCHSECONDS" '
+    def account($k; $plan): {key: ($k + "#demo"), name: $k, email: ($k + "@example.com"), plan: $plan,
+      api: false, active: false, left: null, tone: "", note: "", noteTone: "", stale: false, rate: "", eta: "",
+      perMin: null, etaSec: null, resetAt: null, resetWindow: null, freeAt: null, signin: false,
+      cap: null, capInput: null, spent: null, capFrom: null, limits: []};
+    def limit($label; $group; $left; $tone; $note; $main; $reset):
+      {label: $label, group: $group, left: $left, tone: $tone, note: $note, main: $main, resetAt: $reset};
+    def full($k; $free): account($k; "Team 5x") + {left: 0, tone: "r", note: "full", noteTone: "r",
+        freeAt: ($now + $free), resetAt: ($now + $free), resetWindow: 18000,
+        limits: [limit("Session"; "session"; 0; "r"; "in \($free / 60 | floor)m"; true; $now + $free),
+                 limit("Weekly"; "weekly"; 36; "g"; "Mon 13:30"; false; $now + 352800)]};
+    def fresh($k; $used; $rem): account($k; "Team 5x") + {left: (100 - $used), tone: "g",
+        resetAt: (if $rem > 0 then $now + $rem else null end), resetWindow: (if $rem > 0 then 18000 else null end),
+        limits: [limit("Session"; "session"; 100 - $used; "g"; (if $rem > 0 then "in \($rem / 3600 | floor)h" else "idle" end); true;
+                       (if $rem > 0 then $now + $rem else 0 end)),
+                 limit("Weekly"; "weekly"; 100 - ($used / 2 | floor); "g"; "9 Dec 11:30"; false; $now + 549000)]};
+    ($now + 352800) as $week
+    | (account("work1"; "Team 5x") + {active: ($scene != "console"), left: 91, tone: "g", rate: "+0.2%/min", eta: "7h30m",
+        perMin: 0.2, etaSec: 27000, resetAt: ($now + 16440), resetWindow: 18000,
+        limits: [limit("Session"; "session"; 91; "g"; "in 4h 34m"; true; $now + 16440),
+                 limit("Weekly"; "weekly"; 99; "g"; "Mon 13:30"; false; $week),
+                 limit("Weekly Fable"; "weekly"; 100; "g"; "Mon 13:30"; false; $week)]}) as $work1
+    | (account("billing"; "Console") + {api: true, active: ($scene == "console"), left: 95, tone: "g",
+        cap: "$250.00", capInput: "250", spent: "$12.40", capFrom: ($now - 432000),
+        limits: [limit("Credits"; "credits"; 95; "g"; "est. $12.40 of $250.00"; true; 0)]}) as $billing
+    | (if $scene == "low" then
+         [$work1 + {left: 3, tone: "r", rate: "+0.6%/min", eta: "2m", perMin: 0.6, etaSec: 120,
+                    resetAt: ($now + 1440), limits: [limit("Session"; "session"; 3; "r"; "in 24m"; true; $now + 1440),
+                                                     limit("Weekly"; "weekly"; 59; "g"; "Mon 13:30"; false; $week)]},
+          fresh("work2"; 0; 0), full("personal"; 1440), $billing]
+       elif $scene == "console" then
+         [$billing, full("personal"; 1440), full("work1"; 4320), full("work2"; 11100)]
+       elif $scene == "signin" then
+         [$work1 + {left: null, tone: "", note: "this login has expired", noteTone: "y", signin: true, rate: "", eta: "",
+                    perMin: null, etaSec: null, resetAt: null, resetWindow: null, limits: []},
+          fresh("work2"; 12; 12600), fresh("personal"; 38; 8100), $billing]
+       else
+         [$work1, full("personal"; 1440), fresh("work2"; 0; 0), $billing]
+       end) as $accounts
+    | {note: "", accounts: $accounts,
+       order: ($accounts | sort_by(if .active then 0 elif .signin then 4 elif .left == 0 then 3 elif .api then 2 else 1 end)
+               | map(.key)),
+       settings: {auto: ($scene != "low"), at: 99, model: "", notify: true, login: true, awake: ($scene != "signin"),
+                  log: $log, claudeModel: "opus", models: ["Fable"], menubar: "full", color: "low",
+                  notifySwitch: true, notifyLow: true, notifySignin: true, notifySound: true},
+       alert: (if $scene == "low" then {id: "demo", text: "work1 is at 97%. work2 has the most room.",
+                                        to: "work2#demo", toName: "work2"} else null end)}' >&p
   wait $!
 }
 
@@ -3688,12 +4771,22 @@ _oof() {
       if (( CURRENT == 3 )); then
         local -a sk=('auto:switch automatically, on or off' 'at:the percentage to switch at'
                      'model:which model'"'"'s limits count' 'notify:notifications, on or off'
+                     'notify-switch:a notification when oof switches, on or off'
+                     'notify-low:a notification when an account runs low, on or off'
+                     'notify-signin:a notification when a login needs signing in, on or off'
+                     'notify-sound:a sound with the running low ones, on or off'
                      'login:start in the background at login, on or off'
-                     'awake:keep the display awake while oof runs, on or off')
+                     'awake:keep the display awake while oof runs, on or off'
+                     'order:accounts to switch to in this order, or auto'
+                     'menubar:what the menu bar shows, rings, name, full or numbers'
+                     'color:when the menu bar rings take a colour, low or always')
         _describe -t settings setting sk
       elif (( CURRENT == 4 )); then
         case $words[3] in
-          auto|notify|login|awake) compadd on off ;;
+          auto|notify|notify-*|login|awake) compadd on off ;;
+          menubar)           compadd rings name full numbers ;;
+          order)             compadd auto ;;
+          color)             compadd low always ;;
           at)                compadd 90 95 99 ;;
           model)             compadd default all opus sonnet fable ;;
         esac
@@ -3788,7 +4881,7 @@ help_for() {
       text="Stops oof in the background, or oof auto in a terminal. Quit in the menu bar does the same. Starting at login is left as it is." ;;
     set)
       usage="oof set [<setting> <value>]"
-      text="With nothing after it, lists the settings. auto (on or off) is whether oof auto and oof start switch by themselves. at (50 to 99) is the percentage of any limit they switch at. model is which model's limits count, like opus or fable, all for every limit, or default for the model claude starts with. notify (on or off) is for notifications. login (on or off) is whether oof starts in the background when you log in. awake (on or off) is what oof awake sets. They live in ${SETTINGS/#$HOME/~}, a running oof auto picks changes up straight away, and the menu bar changes the same ones. OOF_AUTO_AT, OOF_MODEL and OOF_AUTO_NOTIFY still win for a run started from a terminal." ;;
+      text="With nothing after it, lists the settings. auto (on or off) is whether oof auto and oof start switch by themselves. at (50 to 99) is the percentage of any limit they switch at. model is which model's limits count, like opus or fable, all for every limit, or default for the model claude starts with. notify (on or off) is for notifications, and notify-switch, notify-low and notify-signin (on or off) for each kind: when oof switches, when an account runs low with auto switching off, and when a saved login stops working. notify-sound (on or off) is the sound the running low ones make. order is the accounts to switch to, best first, like work2,work1, until you set it back to auto, where oof spends whichever account's room expires soonest. menubar is what the menu bar shows: rings, name (the account and rings), full (the account, percent and rings) or numbers (the account, and rings with their figures inside). color is when its rings take a colour: low, or always. login (on or off) is whether oof starts in the background when you log in. awake (on or off) is what oof awake sets. They live in ${SETTINGS/#$HOME/~}, a running oof auto picks changes up straight away, and the menu bar changes the same ones. OOF_AUTO_AT, OOF_MODEL and OOF_AUTO_NOTIFY still win for a run started from a terminal." ;;
     awake)
       usage="oof awake [on|off]"
       text="Keeps the display from sleeping while oof runs, the way caffeinate -d does, until you turn it off. It's remembered, so it carries on after oof restarts or you log in with oof start. With nothing after it, says whether it's on. The menu bar shows a small cup while it is, and Keep Display Awake in its menu does the same thing. The caffeinate it runs ends with oof, so the display can always sleep again once oof stops." ;;
