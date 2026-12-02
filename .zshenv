@@ -27,3 +27,10 @@ fi
 
 # Supply chain: refuse Homebrew bottles without a valid build attestation
 export HOMEBREW_VERIFY_ATTESTATIONS=1
+
+# T3 Code: no PostHog analytics, relay tracing or OpenTelemetry export.
+# GUI launches get these from the io.github.ankushkun.telemetry-off LaunchAgent.
+export DO_NOT_TRACK=1
+export T3CODE_TELEMETRY_ENABLED=false
+export T3CODE_OTEL_SDK_DISABLED=true
+export OTEL_SDK_DISABLED=true
